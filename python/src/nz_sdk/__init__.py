@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 from ._x509 import CertificateHostnameMismatchError, verify_cert_hostname
 from .agent import NezhaAgent, SyncNezhaAgent

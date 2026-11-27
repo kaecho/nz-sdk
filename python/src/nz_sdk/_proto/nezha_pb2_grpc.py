@@ -5,7 +5,7 @@ import warnings
 
 from . import nezha_pb2 as nezha__pb2
 
-GRPC_GENERATED_VERSION = '1.85.4'
+GRPC_GENERATED_VERSION = '1.60.0'
 GRPC_VERSION = grpc.__version__
 _version_not_supported = False
 
@@ -13,7 +13,7 @@ try:
     from grpc._utilities import first_version_is_lower
     _version_not_supported = first_version_is_lower(GRPC_VERSION, GRPC_GENERATED_VERSION)
 except ImportError:
-    _version_not_supported = True
+    _version_not_supported = False
 
 if _version_not_supported:
     raise RuntimeError(
@@ -37,33 +37,27 @@ class NezhaServiceStub:
         self.ReportSystemState = channel.stream_stream(
                 '/proto.NezhaService/ReportSystemState',
                 request_serializer=nezha__pb2.State.SerializeToString,
-                response_deserializer=nezha__pb2.Receipt.FromString,
-                _registered_method=True)
+                response_deserializer=nezha__pb2.Receipt.FromString)
         self.ReportSystemInfo = channel.unary_unary(
                 '/proto.NezhaService/ReportSystemInfo',
                 request_serializer=nezha__pb2.Host.SerializeToString,
-                response_deserializer=nezha__pb2.Receipt.FromString,
-                _registered_method=True)
+                response_deserializer=nezha__pb2.Receipt.FromString)
         self.RequestTask = channel.stream_stream(
                 '/proto.NezhaService/RequestTask',
                 request_serializer=nezha__pb2.TaskResult.SerializeToString,
-                response_deserializer=nezha__pb2.Task.FromString,
-                _registered_method=True)
+                response_deserializer=nezha__pb2.Task.FromString)
         self.IOStream = channel.stream_stream(
                 '/proto.NezhaService/IOStream',
                 request_serializer=nezha__pb2.IOStreamData.SerializeToString,
-                response_deserializer=nezha__pb2.IOStreamData.FromString,
-                _registered_method=True)
+                response_deserializer=nezha__pb2.IOStreamData.FromString)
         self.ReportGeoIP = channel.unary_unary(
                 '/proto.NezhaService/ReportGeoIP',
                 request_serializer=nezha__pb2.GeoIP.SerializeToString,
-                response_deserializer=nezha__pb2.GeoIP.FromString,
-                _registered_method=True)
+                response_deserializer=nezha__pb2.GeoIP.FromString)
         self.ReportSystemInfo2 = channel.unary_unary(
                 '/proto.NezhaService/ReportSystemInfo2',
                 request_serializer=nezha__pb2.Host.SerializeToString,
-                response_deserializer=nezha__pb2.Uint64Receipt.FromString,
-                _registered_method=True)
+                response_deserializer=nezha__pb2.Uint64Receipt.FromString)
 
 
 class NezhaServiceServicer:
@@ -142,7 +136,8 @@ def add_NezhaServiceServicer_to_server(servicer, server):
     generic_handler = grpc.method_handlers_generic_handler(
             'proto.NezhaService', rpc_method_handlers)
     server.add_generic_rpc_handlers((generic_handler,))
-    server.add_registered_method_handlers('proto.NezhaService', rpc_method_handlers)
+    if hasattr(server, 'add_registered_method_handlers'):
+        server.add_registered_method_handlers('proto.NezhaService', rpc_method_handlers)
 
 
  # This class is part of an EXPERIMENTAL API.
@@ -173,8 +168,7 @@ class NezhaService:
             compression,
             wait_for_ready,
             timeout,
-            metadata,
-            _registered_method=True)
+            metadata)
 
     @staticmethod
     def ReportSystemInfo(request,
@@ -200,8 +194,7 @@ class NezhaService:
             compression,
             wait_for_ready,
             timeout,
-            metadata,
-            _registered_method=True)
+            metadata)
 
     @staticmethod
     def RequestTask(request_iterator,
@@ -227,8 +220,7 @@ class NezhaService:
             compression,
             wait_for_ready,
             timeout,
-            metadata,
-            _registered_method=True)
+            metadata)
 
     @staticmethod
     def IOStream(request_iterator,
@@ -254,8 +246,7 @@ class NezhaService:
             compression,
             wait_for_ready,
             timeout,
-            metadata,
-            _registered_method=True)
+            metadata)
 
     @staticmethod
     def ReportGeoIP(request,
@@ -281,8 +272,7 @@ class NezhaService:
             compression,
             wait_for_ready,
             timeout,
-            metadata,
-            _registered_method=True)
+            metadata)
 
     @staticmethod
     def ReportSystemInfo2(request,
@@ -308,5 +298,4 @@ class NezhaService:
             compression,
             wait_for_ready,
             timeout,
-            metadata,
-            _registered_method=True)
+            metadata)
