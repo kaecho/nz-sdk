@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
+from ._x509 import CertificateHostnameMismatchError, verify_cert_hostname
 from .agent import NezhaAgent, SyncNezhaAgent
 from .client import NezhaClient, build_auth_metadata
 from .config import (
+    STEALTH_CONFIG_KEYS,
     UPSTREAM_CONFIG_KEYS,
     AgentConfig,
     ConfigValidationError,
@@ -16,7 +18,15 @@ from .config import (
     load_config,
     save_config,
 )
+from .doh import (
+    DEFAULT_DOH_SERVERS,
+    DoHResolutionError,
+    DoHResolver,
+    HTTPSRecord,
+    should_bypass_doh,
+)
 from .metrics import PsutilCollector
+from .stealth_bridge import LoopbackTLSBridge
 from .types import (
     GeoIPInfo,
     GPUStat,
@@ -53,14 +63,21 @@ from .types import (
 __all__ = [
     "__version__",
     "AgentConfig",
+    "CertificateHostnameMismatchError",
     "ConfigValidationError",
+    "DEFAULT_DOH_SERVERS",
+    "DoHResolutionError",
+    "DoHResolver",
     "GPUStat",
     "GeoIPInfo",
+    "HTTPSRecord",
     "HostInfo",
     "HostState",
+    "LoopbackTLSBridge",
     "NezhaAgent",
     "NezhaClient",
     "PsutilCollector",
+    "STEALTH_CONFIG_KEYS",
     "SensorTemperature",
     "SyncNezhaAgent",
     "SystemCollector",
@@ -95,4 +112,6 @@ __all__ = [
     "is_valid_uuid",
     "load_config",
     "save_config",
+    "should_bypass_doh",
+    "verify_cert_hostname",
 ]

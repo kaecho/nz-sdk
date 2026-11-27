@@ -151,6 +151,30 @@ See [`docs/SPEC.md`](./docs/SPEC.md#3-configuration-schema--persistence) for all
 
 ---
 
+## Stealth Transport (Default-On DoH & Hidden SNI)
+
+To minimize cleartext domain leakage to passive network observers, both Python and Node.js SDKs enable **RFC 8484 DNS over HTTPS (DoH)** and **Hidden SNI** **by default** (`doh: true`, `hide_sni: true`):
+
+- **Zero plaintext DNS**: Resolves `server` domains over IP-based RFC 8484 DoH (`POST /dns-query`, `application/dns-message`) using parallel racing across global + APAC IP resolvers (`1.1.1.1`, `8.8.8.8`, `223.5.5.5`, `1.12.12.12`), bypassing IP literals and `localhost` automatically.
+- **Hidden TLS SNI**: Omits the TLS `server_name` (`0x0000`) ClientHello extension completely (or sends an explicit decoy `sni`) via an in-process loopback TLS bridge while preserving the real HTTP/2 `:authority` header **and** full X.509 CA chain + RFC 6125 hostname/SAN verification against the real server hostname whenever `insecure_tls: false`.
+- **Upstream isolation**: Stealth options never leak into `ReportConfig` (`TaskTypeReportConfig`) and are preserved across remote `ApplyConfig` / `ServerTransferApply` reloads.
+
+| Config Key | Env Var (`NZ_*`) | CLI Flag | Default | Description |
+|---|---|---|---|---|
+| `doh` | `NZ_DOH` | `--doh` / `--no-doh` | `true` | Resolve `server` hostname via RFC 8484 DoH |
+| `doh_servers` | `NZ_DOH_SERVERS` | `--doh-server <url>` (repeatable) | `1.1.1.1`, `8.8.8.8`, `223.5.5.5`, `1.12.12.12` | `https://` RFC 8484 DoH endpoints |
+| `doh_fallback_system_dns` | `NZ_DOH_FALLBACK_SYSTEM_DNS` | `--doh-fallback` / `--no-doh-fallback` | `true` | Fall back to system DNS if all DoH resolvers fail (`false` = strict no-leak) |
+| `hide_sni` | `NZ_HIDE_SNI` | `--hide-sni` / `--no-hide-sni` | `true` | Omit TLS ClientHello SNI extension when `sni` is empty |
+| `sni` | `NZ_SNI` | `--sni <host>` | `""` | Explicit decoy/fronting TLS SNI (cert still verified against real `server` host) |
+| `sni_fallback` | `NZ_SNI_FALLBACK` | `--sni-fallback` / `--no-sni-fallback` | `false` | Retry with real SNI on TLS alert or cert hostname mismatch |
+
+> [!TIP]
+> **Cloudflare / SNI-gated multi-vhost proxies**: `sni_fallback` defaults to `false` (fail-closed) to prevent on-path SNI downgrade attacks. If your panel sits behind Cloudflare or a multi-vhost Nginx/Caddy proxy that rejects SNI-less handshakes, either set a custom fronting decoy (`sni: "cdn.example.com"` / `--sni`), explicitly enable fallback (`sni_fallback: true` / `--sni-fallback`), or disable hidden SNI (`hide_sni: false` / `--no-hide-sni`).
+
+See [`docs/STEALTH_SPEC.md`](./docs/STEALTH_SPEC.md) for the full transport architecture, RFC 8484 wire details, and security model.
+
+---
+
 ## Feature Parity with `nezhahq/agent`
 
 Aligned against upstream `nezhahq/agent` commit `9393642` (post-`v2.4.0`) and `nezhahq/nezha` commit `22f2184` (post-`v2.7.0`):
@@ -176,6 +200,7 @@ Aligned against upstream `nezhahq/agent` commit `9393642` (post-`v2.4.0`) and `n
 | MCP RPCs: `Exec` (15), `FsList` (16), `FsRead` (17), `FsWrite` (18), `FsDelete` (19) | Yes | Yes | Yes | Atomic writes, root/ADS guards, sanitized errors |
 | MCP `FsTransfer` (20) over `IOStream` | Yes | Yes | Yes | 100 MiB cap, `NZTU`/`NZTD`/`NZTC`/`NZTO`/`NZTE` |
 | Custom collectors & lifecycle hooks | No | Yes | Yes | Core programmatic SDK extensibility |
+| Default-on RFC 8484 DoH + Hidden SNI | No | Yes | Yes | Omitted/decoy SNI with full real-host X.509 verification |
 
 ---
 
@@ -196,7 +221,8 @@ nz-sdk/
 ├── tests/
 │   └── interop/              # Real Go gRPC wire-compatibility server & E2E verification suite
 ├── docs/
-│   └── SPEC.md               # Complete protocol, binary framing, and SDK specification
+│   ├── SPEC.md               # Complete protocol, binary framing, and SDK specification
+│   └── STEALTH_SPEC.md       # Default-on RFC 8484 DoH & Hidden SNI transport specification
 └── .github/
     └── workflows/            # CI, PyPI publishing, and npm publishing workflows
 ```
@@ -252,7 +278,7 @@ This repository includes three GitHub Actions workflows under [`.github/workflow
 
 - **`ci.yml`** — Runs Python matrix (`3.10`–`3.13`, plus experimental `3.14`), Node.js matrix (`20`, `22`), package build + clean-install smoke tests, and the Go wire-compatibility interop suite on every push to `main` and pull request.
 - **`publish-pypi.yml`** — Publishes `python/` to PyPI on tags `v*` or `py-v*`, or manually to TestPyPI/PyPI via `workflow_dispatch`.
-- **`publish-npm.yml`** — Publishes `node/` to npm on tags `v*` or `node-v*`, or manually (with optional `dry_run`) via `workflow_dispatch`.
+- **`publish-npm.yml`** — Publishes `node/` to npm on tags `v*` or `node-v*`, or manually (with optional `dry_run` and `stage` for `npm stage publish`) via `workflow_dispatch`.
 
 ### 1. Configure PyPI Publishing (Recommended: Trusted Publishing / OIDC)
 

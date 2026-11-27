@@ -65,6 +65,106 @@ def generate_self_signed_cert(
     return cert_pem, key_pem, expires
 
 
+def generate_ca_and_leaf_cert(
+    *,
+    common_name: str = "real.panel.test",
+    dns_sans: tuple[str, ...] = ("real.panel.test",),
+    ip_sans: tuple[str, ...] = (),
+    ca_cn: str = "Nezha Stealth Test CA",
+) -> tuple[bytes, bytes, bytes]:
+    """Generate an OpenSSL 3.5 VERIFY_X509_STRICT-compliant CA cert + signed leaf cert/key.
+
+    Includes SubjectKeyIdentifier, AuthorityKeyIdentifier, BasicConstraints, and KeyUsage.
+    Returns ``(ca_cert_pem, leaf_cert_pem, leaf_key_pem)``.
+    """
+    import ipaddress
+
+    now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+    ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, ca_cn)])
+    ca_ski = x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key())
+    ca_cert = (
+        x509.CertificateBuilder()
+        .subject_name(ca_name)
+        .issuer_name(ca_name)
+        .public_key(ca_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(minutes=5))
+        .not_valid_after(now + datetime.timedelta(days=365))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .add_extension(
+            x509.KeyUsage(
+                digital_signature=True,
+                content_commitment=False,
+                key_encipherment=False,
+                data_encipherment=False,
+                key_agreement=False,
+                key_cert_sign=True,
+                crl_sign=True,
+                encipher_only=False,
+                decipher_only=False,
+            ),
+            critical=True,
+        )
+        .add_extension(ca_ski, critical=False)
+        .add_extension(
+            x509.AuthorityKeyIdentifier.from_issuer_subject_key_identifier(ca_ski),
+            critical=False,
+        )
+        .sign(private_key=ca_key, algorithm=hashes.SHA256())
+    )
+
+    leaf_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    leaf_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)])
+    leaf_ski = x509.SubjectKeyIdentifier.from_public_key(leaf_key.public_key())
+    san_entries: list[x509.GeneralName] = [x509.DNSName(d) for d in dns_sans]
+    for ip_str in ip_sans:
+        san_entries.append(x509.IPAddress(ipaddress.ip_address(ip_str)))
+
+    builder = (
+        x509.CertificateBuilder()
+        .subject_name(leaf_name)
+        .issuer_name(ca_name)
+        .public_key(leaf_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(minutes=5))
+        .not_valid_after(now + datetime.timedelta(days=365))
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(
+            x509.KeyUsage(
+                digital_signature=True,
+                content_commitment=False,
+                key_encipherment=True,
+                data_encipherment=False,
+                key_agreement=False,
+                key_cert_sign=False,
+                crl_sign=False,
+                encipher_only=False,
+                decipher_only=False,
+            ),
+            critical=True,
+        )
+        .add_extension(leaf_ski, critical=False)
+        .add_extension(
+            x509.AuthorityKeyIdentifier.from_issuer_subject_key_identifier(ca_ski),
+            critical=False,
+        )
+    )
+    if san_entries:
+        builder = builder.add_extension(x509.SubjectAlternativeName(san_entries), critical=False)
+
+    leaf_cert = builder.sign(private_key=ca_key, algorithm=hashes.SHA256())
+    return (
+        ca_cert.public_bytes(serialization.Encoding.PEM),
+        leaf_cert.public_bytes(serialization.Encoding.PEM),
+        leaf_key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.TraditionalOpenSSL,
+            encryption_algorithm=serialization.NoEncryption(),
+        ),
+    )
+
+
 @dataclass
 class RecordedIOStream:
     metadata: dict[str, str]

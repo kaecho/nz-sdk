@@ -1,13 +1,29 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import YAML from 'yaml';
 import { isValidUuid } from './proto.js';
-import type { AgentConfig, ResolvedAgentConfig, UpstreamAgentConfig } from './types.js';
+import { DEFAULT_DOH_SERVERS } from './transport/doh.js';
+import type {
+  AgentConfig,
+  ResolvedAgentConfig,
+  StealthConfig,
+  UpstreamAgentConfig,
+} from './types.js';
 
 export const DEFAULT_AGENT_VERSION = 'v2.4.0';
 export const DEFAULT_RECONNECT_DELAY_MS = 10_000;
 export const DEFAULT_RELOAD_DELAY_MS = 10_000;
+
+export const STEALTH_CONFIG_KEYS: ReadonlyArray<keyof StealthConfig> = [
+  'doh',
+  'doh_servers',
+  'doh_fallback_system_dns',
+  'hide_sni',
+  'sni',
+  'sni_fallback',
+] as const;
 
 export const UPSTREAM_CONFIG_KEYS: ReadonlyArray<keyof UpstreamAgentConfig> = [
   'server',
@@ -37,7 +53,7 @@ export const UPSTREAM_CONFIG_KEYS: ReadonlyArray<keyof UpstreamAgentConfig> = [
   'use_atomgit_to_upgrade',
 ] as const;
 
-const BOOLEAN_KEYS = new Set<keyof UpstreamAgentConfig>([
+const BOOLEAN_KEYS = new Set<keyof UpstreamAgentConfig | keyof StealthConfig>([
   'debug',
   'tls',
   'insecure_tls',
@@ -53,6 +69,10 @@ const BOOLEAN_KEYS = new Set<keyof UpstreamAgentConfig>([
   'disable_send_query',
   'use_gitee_to_upgrade',
   'use_atomgit_to_upgrade',
+  'doh',
+  'doh_fallback_system_dns',
+  'hide_sni',
+  'sni_fallback',
 ]);
 
 const NUMBER_KEYS = new Set<keyof UpstreamAgentConfig>([
@@ -61,10 +81,11 @@ const NUMBER_KEYS = new Set<keyof UpstreamAgentConfig>([
   'self_update_period',
 ]);
 
-const STRING_ARRAY_KEYS = new Set<keyof UpstreamAgentConfig>([
+const STRING_ARRAY_KEYS = new Set<keyof UpstreamAgentConfig | keyof StealthConfig>([
   'custom_ip_api',
   'hard_drive_partition_allowlist',
   'dns',
+  'doh_servers',
 ]);
 
 export function generateUuid(): string {
@@ -137,14 +158,18 @@ export function readConfigFromEnv(
   envPrefix = 'NZ_'
 ): Partial<AgentConfig> {
   const result: Record<string, unknown> = {};
-  for (const key of UPSTREAM_CONFIG_KEYS) {
+  const allKeys: ReadonlyArray<keyof UpstreamAgentConfig | keyof StealthConfig> = [
+    ...UPSTREAM_CONFIG_KEYS,
+    ...STEALTH_CONFIG_KEYS,
+  ];
+  for (const key of allKeys) {
     const envName = `${envPrefix}${key.toUpperCase()}`;
     const raw = env[envName];
     if (raw === undefined) continue;
 
     if (BOOLEAN_KEYS.has(key)) {
       result[key] = parseBoolEnv(raw);
-    } else if (NUMBER_KEYS.has(key)) {
+    } else if (NUMBER_KEYS.has(key as keyof UpstreamAgentConfig)) {
       const n = Number(raw.trim());
       if (!Number.isFinite(n) || n < 0 || !Number.isInteger(n)) {
         throw new Error(`Invalid integer value for ${envName}: ${JSON.stringify(raw)}`);
@@ -159,6 +184,37 @@ export function readConfigFromEnv(
     }
   }
   return result as Partial<AgentConfig>;
+}
+
+function validateSniHostname(raw: string): string {
+  if (raw === '') return '';
+  if (/\s/.test(raw)) {
+    throw new Error(`Config validation failed: "sni" must not contain whitespace: ${JSON.stringify(raw)}`);
+  }
+  if (raw.includes('://') || raw.includes(':') || raw.includes('/') || raw.includes('\\')) {
+    throw new Error(`Config validation failed: "sni" must be a bare DNS hostname without scheme or port: ${JSON.stringify(raw)}`);
+  }
+  const stripped = raw.replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  if (!stripped || net.isIP(stripped) !== 0) {
+    throw new Error(`Config validation failed: "sni" must be a valid DNS hostname, not an IP literal: ${JSON.stringify(raw)}`);
+  }
+  let asciiHost: string;
+  try {
+    const parsed = new URL(`http://${stripped}`);
+    asciiHost = parsed.hostname.replace(/\.+$/, '');
+  } catch {
+    throw new Error(`Config validation failed: invalid "sni" hostname: ${JSON.stringify(raw)}`);
+  }
+  if (!asciiHost || asciiHost.length > 253 || net.isIP(asciiHost) !== 0) {
+    throw new Error(`Config validation failed: invalid "sni" hostname: ${JSON.stringify(raw)}`);
+  }
+  const labels = asciiHost.split('.');
+  for (const label of labels) {
+    if (label.length < 1 || label.length > 63 || !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label)) {
+      throw new Error(`Config validation failed: invalid DNS label in "sni": ${JSON.stringify(raw)}`);
+    }
+  }
+  return asciiHost;
 }
 
 export function validateConfig(input: AgentConfig): ResolvedAgentConfig {
@@ -248,6 +304,33 @@ export function validateConfig(input: AgentConfig): ResolvedAgentConfig {
     throw new Error(`Config validation failed: "reloadDelayMs" must be >= 0`);
   }
 
+  let dohServers: string[];
+  if (input.doh_servers === undefined) {
+    dohServers = [...DEFAULT_DOH_SERVERS];
+  } else if (Array.isArray(input.doh_servers)) {
+    const cleaned = input.doh_servers.map((u) => String(u).trim()).filter(Boolean);
+    dohServers = cleaned.length > 0 ? cleaned : [...DEFAULT_DOH_SERVERS];
+  } else {
+    throw new Error('Config validation failed: "doh_servers" must be an array of https:// URLs');
+  }
+
+  for (const dohUrl of dohServers) {
+    let parsed: URL;
+    try {
+      parsed = new URL(dohUrl);
+    } catch {
+      throw new Error(`Config validation failed: invalid doh_servers URL: ${dohUrl}`);
+    }
+    if (parsed.protocol !== 'https:') {
+      throw new Error(
+        `Config validation failed: doh_servers URL must use https:// scheme: ${dohUrl}`
+      );
+    }
+  }
+
+  const sniRaw = input.sni === undefined ? '' : String(input.sni);
+  const sni = validateSniHostname(sniRaw);
+
   return {
     server,
     client_secret: clientSecret,
@@ -274,10 +357,17 @@ export function validateConfig(input: AgentConfig): ResolvedAgentConfig {
     self_update_period: selfUpdatePeriod,
     use_gitee_to_upgrade: Boolean(input.use_gitee_to_upgrade ?? false),
     use_atomgit_to_upgrade: Boolean(input.use_atomgit_to_upgrade ?? false),
+    doh: Boolean(input.doh ?? true),
+    doh_servers: dohServers,
+    doh_fallback_system_dns: Boolean(input.doh_fallback_system_dns ?? true),
+    hide_sni: Boolean(input.hide_sni ?? true),
+    sni,
+    sni_fallback: Boolean(input.sni_fallback ?? false),
     agentVersion: input.agentVersion?.trim() || DEFAULT_AGENT_VERSION,
     reconnectDelayMs,
     reloadDelayMs,
     configPath: input.configPath,
+    rootCertificates: input.rootCertificates,
   };
 }
 
@@ -314,17 +404,48 @@ export function toUpstreamConfig(config: ResolvedAgentConfig): UpstreamAgentConf
 export function cloneConfig(config: ResolvedAgentConfig): ResolvedAgentConfig {
   return {
     ...toUpstreamConfig(config),
+    doh: config.doh,
+    doh_servers: [...config.doh_servers],
+    doh_fallback_system_dns: config.doh_fallback_system_dns,
+    hide_sni: config.hide_sni,
+    sni: config.sni,
+    sni_fallback: config.sni_fallback,
     agentVersion: config.agentVersion,
     reconnectDelayMs: config.reconnectDelayMs,
     reloadDelayMs: config.reloadDelayMs,
     configPath: config.configPath,
+    rootCertificates: config.rootCertificates,
   };
+}
+
+function areStringArraysEqual(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function toSerializableLocalConfig(config: ResolvedAgentConfig): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...toUpstreamConfig(config) };
+  // Preserve non-default stealth fields in local YAML while keeping default saves byte-clean upstream format
+  if (config.doh !== true) out.doh = config.doh;
+  if (!areStringArraysEqual(config.doh_servers, DEFAULT_DOH_SERVERS)) {
+    out.doh_servers = [...config.doh_servers];
+  }
+  if (config.doh_fallback_system_dns !== true) {
+    out.doh_fallback_system_dns = config.doh_fallback_system_dns;
+  }
+  if (config.hide_sni !== true) out.hide_sni = config.hide_sni;
+  if (config.sni !== '') out.sni = config.sni;
+  if (config.sni_fallback !== false) out.sni_fallback = config.sni_fallback;
+  return out;
 }
 
 export function saveConfig(config: ResolvedAgentConfig, filePath: string): void {
   const dir = path.dirname(path.resolve(filePath));
   fs.mkdirSync(dir, { recursive: true, mode: 0o750 });
-  const content = YAML.stringify(toUpstreamConfig(config));
+  const content = YAML.stringify(toSerializableLocalConfig(config));
   fs.writeFileSync(filePath, content, { encoding: 'utf8', mode: 0o600 });
   if (process.platform !== 'win32') {
     fs.chmodSync(filePath, 0o600);
@@ -381,10 +502,18 @@ export function mergePartialConfig(
 ): ResolvedAgentConfig {
   const merged: Record<string, unknown> = {
     ...toUpstreamConfig(current),
+    // Preserve all 6 active stealth fields & SDK extensions across ApplyConfig / ServerTransferApply
+    doh: current.doh,
+    doh_servers: [...current.doh_servers],
+    doh_fallback_system_dns: current.doh_fallback_system_dns,
+    hide_sni: current.hide_sni,
+    sni: current.sni,
+    sni_fallback: current.sni_fallback,
     agentVersion: current.agentVersion,
     reconnectDelayMs: current.reconnectDelayMs,
     reloadDelayMs: current.reloadDelayMs,
     configPath: current.configPath,
+    rootCertificates: current.rootCertificates,
   };
 
   for (const key of UPSTREAM_CONFIG_KEYS) {

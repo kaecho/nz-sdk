@@ -3,7 +3,7 @@ import { NezhaAgent } from './agent.js';
 import { DEFAULT_AGENT_VERSION, loadConfig } from './config.js';
 import type { AgentConfig } from './types.js';
 
-const SDK_VERSION = '0.1.0';
+const SDK_VERSION = '0.2.0';
 
 function printHelp(): void {
   console.log(`nz-agent (nz-sdk v${SDK_VERSION}, protocol ${DEFAULT_AGENT_VERSION})
@@ -19,6 +19,15 @@ Options:
   -u, --uuid <uuid>            Agent RFC 4122 UUID (NZ_UUID)
       --tls                    Enable TLS transport (NZ_TLS)
       --insecure-tls           Skip TLS certificate verification (NZ_INSECURE_TLS)
+      --doh / --no-doh         Enable/disable RFC 8484 DoH resolution (NZ_DOH, default: on)
+      --doh-server <url>       Custom https:// DoH endpoint (repeatable, NZ_DOH_SERVERS)
+      --doh-fallback / --no-doh-fallback
+                               Allow/deny system DNS fallback if all DoH servers fail (NZ_DOH_FALLBACK_SYSTEM_DNS, default: on)
+      --hide-sni / --no-hide-sni
+                               Omit/send TLS ClientHello SNI extension (NZ_HIDE_SNI, default: on)
+      --sni <host>             Custom/decoy TLS SNI hostname (NZ_SNI)
+      --sni-fallback / --no-sni-fallback
+                               Retry with real SNI on handshake alert/hostname mismatch (NZ_SNI_FALLBACK, default: off)
       --debug                  Enable verbose debug logging (NZ_DEBUG)
       --report-delay <1-4>     Telemetry interval in seconds (NZ_REPORT_DELAY)
       --ip-report-period <sec> GeoIP report interval in seconds (NZ_IP_REPORT_PERIOD)
@@ -46,13 +55,15 @@ function parseArgs(argv: string[]): ParsedCliArgs {
   let showVersion = false;
   let showHelp = false;
 
-  const takeValue = (flag: string, idx: number): string => {
+  const takeValue = (flag: string, idx: number, allowEmpty = false): string => {
     const val = argv[idx + 1];
-    if (val === undefined || val.startsWith('-')) {
+    if (val === undefined || (!allowEmpty && val.startsWith('-'))) {
       throw new Error(`Missing value for option ${flag}`);
     }
     return val;
   };
+
+  let dohServersCli: string[] | undefined;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -87,6 +98,40 @@ function parseArgs(argv: string[]): ParsedCliArgs {
         break;
       case '--insecure-tls':
         overrides.insecure_tls = true;
+        break;
+      case '--doh':
+        overrides.doh = true;
+        break;
+      case '--no-doh':
+        overrides.doh = false;
+        break;
+      case '--doh-server': {
+        const url = takeValue(arg, i++);
+        if (!dohServersCli) dohServersCli = [];
+        dohServersCli.push(url);
+        overrides.doh_servers = dohServersCli;
+        break;
+      }
+      case '--doh-fallback':
+        overrides.doh_fallback_system_dns = true;
+        break;
+      case '--no-doh-fallback':
+        overrides.doh_fallback_system_dns = false;
+        break;
+      case '--hide-sni':
+        overrides.hide_sni = true;
+        break;
+      case '--no-hide-sni':
+        overrides.hide_sni = false;
+        break;
+      case '--sni':
+        overrides.sni = takeValue(arg, i++, true);
+        break;
+      case '--sni-fallback':
+        overrides.sni_fallback = true;
+        break;
+      case '--no-sni-fallback':
+        overrides.sni_fallback = false;
         break;
       case '--debug':
         overrides.debug = true;

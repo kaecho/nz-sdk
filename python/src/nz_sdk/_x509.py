@@ -9,11 +9,16 @@ Used for:
 from __future__ import annotations
 
 import ipaddress
+import ssl
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 _OID_COMMON_NAME = "2.5.4.3"
 _OID_SAN = "2.5.29.17"
+
+
+class CertificateHostnameMismatchError(ssl.SSLCertVerificationError):
+    """Raised when a peer certificate does not match the expected real hostname/IP."""
 
 
 @dataclass
@@ -202,3 +207,92 @@ def format_go_utc_time(dt: datetime) -> str:
     """
     utc_dt = dt.astimezone(timezone.utc)
     return utc_dt.strftime("%Y-%m-%d %H:%M:%S +0000 UTC")
+
+
+def _normalize_dns_name(name: str) -> str:
+    stripped = name.strip().rstrip(".")
+    if not stripped:
+        return ""
+    try:
+        return stripped.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return stripped.lower()
+
+
+def _dnsname_matches(pattern: str, hostname: str) -> bool:
+    """Match a DNS SAN/CN *pattern* against normalized *hostname* per RFC 6125."""
+    pat = _normalize_dns_name(pattern)
+    host = _normalize_dns_name(hostname)
+    if not pat or not host:
+        return False
+    if "*" not in pat:
+        return pat == host
+
+    # RFC 6125 wildcard rules:
+    # - Only a single '*' occupying the entire leftmost label ('*.domain.tld')
+    # - Pattern must have at least 3 labels (never '*' or '*.tld')
+    # - Matches exactly one non-empty leftmost label
+    if not pat.startswith("*.") or pat.count("*") != 1:
+        return False
+    pat_labels = pat.split(".")
+    host_labels = host.split(".")
+    if len(pat_labels) < 3 or len(host_labels) != len(pat_labels):
+        return False
+    return bool(host_labels[0]) and host_labels[1:] == pat_labels[1:]
+
+
+def verify_cert_hostname(der_bytes: bytes, expected_host: str) -> None:
+    """Verify peer certificate DER against *expected_host* per RFC 6125.
+
+    Raises :class:`CertificateHostnameMismatchError` if the certificate does not
+    cover *expected_host*.
+    """
+    if not der_bytes:
+        raise CertificateHostnameMismatchError("peer certificate is empty")
+    host = expected_host.strip()
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    if not host:
+        raise CertificateHostnameMismatchError("expected hostname is empty")
+
+    info = parse_der_certificate(der_bytes)
+
+    # IP literal: match ONLY against IP SANs (never CN)
+    try:
+        expected_ip = ipaddress.ip_address(host)
+    except ValueError:
+        expected_ip = None
+
+    if expected_ip is not None:
+        for ip_san in info.ip_sans:
+            try:
+                if ipaddress.ip_address(ip_san) == expected_ip:
+                    return
+            except ValueError:
+                continue
+        raise CertificateHostnameMismatchError(
+            f"certificate IP SANs {info.ip_sans!r} do not match expected IP {host!r}"
+        )
+
+    # DNS hostname: if DNS SANs exist, match ONLY against DNS SANs (RFC 6125)
+    if info.dns_sans:
+        for dns_san in info.dns_sans:
+            if _dnsname_matches(dns_san, host):
+                return
+        raise CertificateHostnameMismatchError(
+            f"certificate DNS SANs {info.dns_sans!r} do not match expected host {host!r}"
+        )
+
+    # If IP SANs exist without DNS SANs, do not fall back to CN for a DNS name
+    if info.ip_sans:
+        raise CertificateHostnameMismatchError(
+            f"certificate has only IP SANs {info.ip_sans!r} and no DNS SAN for {host!r}"
+        )
+
+    # Fallback to Subject CommonName only when no SAN entries exist
+    if info.subject_cn and _dnsname_matches(info.subject_cn, host):
+        return
+
+    raise CertificateHostnameMismatchError(
+        f"certificate subject CN {info.subject_cn!r} does not match expected host {host!r}"
+    )

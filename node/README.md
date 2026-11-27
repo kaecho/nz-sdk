@@ -5,6 +5,7 @@ Wire-compatible native Node.js & TypeScript SDK and drop-in CLI (`nz-agent`) rei
 - **Pure JavaScript / Zero Native Compilation Required**: Installs cleanly on Linux, macOS, and Windows without C++ build tools (`node-pty` is strictly optional for interactive PTYs, with a built-in zero-native-dep fallback).
 - **Dual ESM & CJS + Full TypeScript Declarations**: Works seamlessly with both `import` and `require`.
 - **Self-Contained**: Bundles the canonical `proto/nezha.proto` schema directly inside the npm package.
+- **Default-On Stealth Transport (DoH & Hidden SNI)**: Uses RFC 8484 binary DNS over HTTPS (`doh: true`) and omits TLS ClientHello SNI (`hide_sni: true`) by default while preserving full X.509 CA + hostname verification against the real target domain and exact HTTP/2 `:authority` routing.
 - **Complete Protocol Parity**: Supports all 6 gRPC RPCs (`ReportSystemInfo2`, `ReportSystemState`, `RequestTask`, `IOStream`, `ReportGeoIP`, `ReportSystemInfo`), 4 auth metadata headers, TLS & `insecure_tls`, all 20 task types (probes, command, config hot-reload & server transfer, MCP RPCs, and IOStream Terminal/NAT/FM v1+v2/FsTransfer).
 
 ## Installation

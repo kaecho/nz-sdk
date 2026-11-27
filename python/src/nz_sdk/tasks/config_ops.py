@@ -94,7 +94,7 @@ class ConfigReloadManager:
             raise ConfigValidationError("config payload must be a JSON object")
 
         candidate = current.clone()
-        candidate.apply_mapping(parsed)
+        candidate.apply_mapping(parsed, allow_stealth=False)
         candidate.validate(require_uuid=True)
         return candidate
 

@@ -1,17 +1,22 @@
-"""Low-level async gRPC client for proto.NezhaService with 4-header auth and TLS."""
+"""Low-level async gRPC client for proto.NezhaService with 4-header auth, DoH, and Hidden SNI."""
 
 from __future__ import annotations
 
-import asyncio
-import ipaddress
 import logging
-import ssl
+from collections.abc import Sequence
 from typing import Any
 
 import grpc
 
 from ._proto import nezha_pb2, nezha_pb2_grpc
-from ._x509 import parse_der_certificate
+from .doh import (
+    DEFAULT_DOH_SERVERS,
+    DoHResolver,
+    is_ip_literal,
+    load_effective_root_certificates,
+    should_bypass_doh,
+)
+from .stealth_bridge import LoopbackTLSBridge
 from .tasks.probes import _split_host_port
 from .types import (
     GeoIPInfo,
@@ -119,85 +124,11 @@ def proto_to_task_request(pb: nezha_pb2.Task) -> TaskRequest:
     return TaskRequest(id=int(pb.id), type=int(pb.type), data=str(pb.data))
 
 
-def _is_ip_literal(host: str) -> bool:
-    try:
-        ipaddress.ip_address(host)
-        return True
-    except ValueError:
-        return False
-
-
-async def _fetch_insecure_peer_tls_info(
-    server: str,
-    timeout: float = 5.0,
-) -> tuple[bytes | None, str | None]:
-    """Fetch peer certificate PEM chain and matching target override name for ``insecure_tls``."""
-    try:
-        host, port = _split_host_port(server)
-    except ValueError:
-        return None, None
-
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-
-    server_hostname = None if _is_ip_literal(host) else host
-    writer: asyncio.StreamWriter | None = None
-    try:
-        _reader, writer = await asyncio.wait_for(
-            asyncio.open_connection(host, port, ssl=ctx, server_hostname=server_hostname),
-            timeout=timeout,
-        )
-        assert writer is not None
-        ssl_obj = writer.get_extra_info("ssl_object")
-        if ssl_obj is None:
-            return None, None
-
-        pem_parts: list[str] = []
-        leaf_der = ssl_obj.getpeercert(binary_form=True)
-        get_chain = getattr(ssl_obj, "get_unverified_chain", None)
-        if callable(get_chain):
-            try:
-                chain = get_chain() or []
-                for cert in chain:
-                    der = cert.public_bytes(encoding=ssl._ssl.ENCODING_PEM)  # type: ignore[attr-defined]
-                    if isinstance(der, bytes):
-                        pem_parts.append(der.decode("ascii"))
-            except Exception:
-                pem_parts = []
-        if not pem_parts and leaf_der:
-            pem_parts.append(ssl.DER_cert_to_PEM_cert(leaf_der))
-
-        override: str | None = None
-        if leaf_der:
-            parsed = parse_der_certificate(leaf_der)
-            # Determine if host already matches a SAN or CN; if not, pick an override
-            matches = (
-                host in parsed.dns_sans
-                or host in parsed.ip_sans
-                or (not parsed.dns_sans and not parsed.ip_sans and host == parsed.subject_cn)
-            )
-            if not matches:
-                if parsed.dns_sans:
-                    override = parsed.dns_sans[0]
-                elif parsed.ip_sans:
-                    override = parsed.ip_sans[0]
-                elif parsed.subject_cn:
-                    override = parsed.subject_cn
-
-        pem_bytes = "\n".join(pem_parts).encode("ascii") if pem_parts else None
-        return pem_bytes, override
-    except Exception as exc:
-        logger.debug("Peer certificate probe for insecure_tls failed: %s", exc)
-        return None, None
-    finally:
-        if writer is not None:
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except OSError:
-                pass
+def _format_host_port(host: str, port: int) -> str:
+    clean = host.strip("[]")
+    if ":" in clean:
+        return f"[{clean}]:{port}"
+    return f"{clean}:{port}"
 
 
 async def create_grpc_channel(
@@ -206,33 +137,77 @@ async def create_grpc_channel(
     tls: bool = False,
     insecure_tls: bool = False,
     root_certificates: bytes | None = None,
-) -> grpc.aio.Channel:
-    """Create a ``grpc.aio.Channel`` supporting plaintext, verified TLS, and ``insecure_tls``."""
+    doh: bool = True,
+    doh_servers: Sequence[str] = DEFAULT_DOH_SERVERS,
+    doh_fallback_system_dns: bool = True,
+    hide_sni: bool = True,
+    sni: str = "",
+    sni_fallback: bool = False,
+    doh_resolver: DoHResolver | None = None,
+) -> tuple[grpc.aio.Channel, LoopbackTLSBridge | None]:
+    """Create a ``grpc.aio.Channel`` and optional ``LoopbackTLSBridge`` per ``STEALTH_SPEC.md §2.3``."""
     options: list[tuple[str, Any]] = [
         ("grpc.max_receive_message_length", _MAX_MESSAGE_BYTES),
         ("grpc.max_send_message_length", _MAX_MESSAGE_BYTES),
         ("grpc.keepalive_permit_without_calls", 1),
     ]
 
+    host, port = _split_host_port(server)
+    real_authority = _format_host_port(host, port)
+    resolver = doh_resolver or DoHResolver(
+        doh_servers,
+        fallback_system_dns=doh_fallback_system_dns,
+        root_certificates=root_certificates,
+    )
+
     if not tls:
-        return grpc.aio.insecure_channel(server, options=options)
+        if doh and not should_bypass_doh(host):
+            ips = await resolver.resolve(host)
+            target = _format_host_port(ips[0], port)
+            options.append(("grpc.default_authority", real_authority))
+            return grpc.aio.insecure_channel(target, options=options), None
+        return grpc.aio.insecure_channel(server, options=options), None
+
+    # TLS path (STEALTH_SPEC.md §2.3 decision matrix)
+    use_bridge = (
+        bool(hide_sni)
+        or bool(sni.strip())
+        or bool(doh)
+        or bool(insecure_tls)
+        or is_ip_literal(host)
+    )
+
+    if not use_bridge:
+        effective_certs = load_effective_root_certificates(root_certificates)
+        creds = grpc.ssl_channel_credentials(root_certificates=effective_certs)
+        return grpc.aio.secure_channel(server, creds, options=options), None
 
     if insecure_tls:
         logger.warning(
             "SECURITY WARNING: insecure_tls=True disables TLS certificate verification for %s",
             server,
         )
-        pem_bytes = root_certificates
-        override_name: str | None = None
-        if pem_bytes is None:
-            pem_bytes, override_name = await _fetch_insecure_peer_tls_info(server)
-        if override_name:
-            options.append(("grpc.ssl_target_name_override", override_name))
-        creds = grpc.ssl_channel_credentials(root_certificates=pem_bytes)
-        return grpc.aio.secure_channel(server, creds, options=options)
 
-    creds = grpc.ssl_channel_credentials(root_certificates=root_certificates)
-    return grpc.aio.secure_channel(server, creds, options=options)
+    if doh and not should_bypass_doh(host):
+        resolved_ips = await resolver.resolve(host)
+    else:
+        resolved_ips = [host]
+
+    bridge = LoopbackTLSBridge(
+        real_host=host,
+        remote_port=port,
+        resolved_ips=resolved_ips,
+        hide_sni=hide_sni,
+        sni=sni,
+        sni_fallback=sni_fallback,
+        insecure_tls=insecure_tls,
+        root_certificates=root_certificates,
+        on_connect_failed=lambda: resolver.invalidate(host),
+    )
+    await bridge.start()
+    options.append(("grpc.default_authority", real_authority))
+    channel = grpc.aio.insecure_channel(bridge.target, options=options)
+    return channel, bridge
 
 
 class NezhaClient:
@@ -244,14 +219,20 @@ class NezhaClient:
         *,
         client_secret: str,
         client_uuid: str,
+        bridge: LoopbackTLSBridge | None = None,
     ) -> None:
         self._channel = channel
+        self._bridge = bridge
         self._stub = nezha_pb2_grpc.NezhaServiceStub(channel)
         self._metadata = build_auth_metadata(client_secret, client_uuid)
 
     @property
     def metadata(self) -> tuple[tuple[str, str], ...]:
         return self._metadata
+
+    @property
+    def bridge(self) -> LoopbackTLSBridge | None:
+        return self._bridge
 
     @classmethod
     async def connect(
@@ -263,14 +244,33 @@ class NezhaClient:
         tls: bool = False,
         insecure_tls: bool = False,
         root_certificates: bytes | None = None,
+        doh: bool = True,
+        doh_servers: Sequence[str] = DEFAULT_DOH_SERVERS,
+        doh_fallback_system_dns: bool = True,
+        hide_sni: bool = True,
+        sni: str = "",
+        sni_fallback: bool = False,
+        doh_resolver: DoHResolver | None = None,
     ) -> NezhaClient:
-        channel = await create_grpc_channel(
+        channel, bridge = await create_grpc_channel(
             server,
             tls=tls,
             insecure_tls=insecure_tls,
             root_certificates=root_certificates,
+            doh=doh,
+            doh_servers=doh_servers,
+            doh_fallback_system_dns=doh_fallback_system_dns,
+            hide_sni=hide_sni,
+            sni=sni,
+            sni_fallback=sni_fallback,
+            doh_resolver=doh_resolver,
         )
-        return cls(channel, client_secret=client_secret, client_uuid=client_uuid)
+        return cls(
+            channel,
+            client_secret=client_secret,
+            client_uuid=client_uuid,
+            bridge=bridge,
+        )
 
     async def report_system_info2(
         self,
@@ -333,4 +333,8 @@ class NezhaClient:
         return self._stub.IOStream(metadata=self._metadata)
 
     async def close(self, grace: float | None = 2.0) -> None:
-        await self._channel.close(grace=grace)
+        try:
+            await self._channel.close(grace=grace)
+        finally:
+            if self._bridge is not None:
+                await self._bridge.close()

@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -38,7 +39,9 @@ type ServerConfig struct {
 	ExpectedUUID      string
 	DashboardBootTime uint64
 	GeoIPCountryCode  string
-	TLSBundle         *CertBundle // if non-nil, serve gRPC over TLS
+	TLSBundle         *CertBundle      // if non-nil (and TLSCert nil), serve gRPC over TLS using TLSBundle.TLSCert
+	TLSCert           *tls.Certificate // explicit TLS leaf cert override (e.g., for stealth domain/wrong-host tests)
+	Listener          net.Listener     // optional custom listener (e.g., ClientHello sniffer listener)
 }
 
 // InteropServer implements /proto.NezhaService/* matching real nezhahq/nezha
@@ -52,6 +55,7 @@ type InteropServer struct {
 
 	mu               sync.Mutex
 	authCounts       map[string]int
+	authorities      map[string][]string
 	authViolations   []string
 	hosts            []*pb.Host
 	states           []*pb.State
@@ -63,13 +67,13 @@ type InteropServer struct {
 	ioHandlers       map[string]IOStreamHandler
 	ioErrors         map[string]chan error
 
-	taskStream     pb.NezhaService_RequestTaskServer
-	taskSendMu     sync.Mutex
-	taskReadyCh    chan struct{}
-	taskReadyOnce  sync.Once
-	hostNotifyCh   chan struct{}
-	stateNotifyCh  chan struct{}
-	geoipNotifyCh  chan struct{}
+	taskStream    pb.NezhaService_RequestTaskServer
+	taskSendMu    sync.Mutex
+	taskReadyCh   chan struct{}
+	taskReadyOnce sync.Once
+	hostNotifyCh  chan struct{}
+	stateNotifyCh chan struct{}
+	geoipNotifyCh chan struct{}
 }
 
 // NewInteropServer creates and starts a listening Go gRPC NezhaService server.
@@ -81,13 +85,20 @@ func NewInteropServer(cfg ServerConfig) (*InteropServer, error) {
 		cfg.GeoIPCountryCode = "US"
 	}
 
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return nil, fmt.Errorf("listen tcp: %w", err)
+	lis := cfg.Listener
+	if lis == nil {
+		var err error
+		lis, err = net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return nil, fmt.Errorf("listen tcp: %w", err)
+		}
 	}
 
 	var opts []grpc.ServerOption
-	if cfg.TLSBundle != nil {
+	if cfg.TLSCert != nil {
+		creds := credentials.NewServerTLSFromCert(cfg.TLSCert)
+		opts = append(opts, grpc.Creds(creds))
+	} else if cfg.TLSBundle != nil {
 		creds := credentials.NewServerTLSFromCert(&cfg.TLSBundle.TLSCert)
 		opts = append(opts, grpc.Creds(creds))
 	}
@@ -97,6 +108,7 @@ func NewInteropServer(cfg ServerConfig) (*InteropServer, error) {
 		grpcSrv:         grpc.NewServer(opts...),
 		listener:        lis,
 		authCounts:      make(map[string]int),
+		authorities:     make(map[string][]string),
 		noResultTaskIDs: make(map[uint64]bool),
 		taskWaiters:     make(map[uint64]chan *pb.TaskResult),
 		ioHandlers:      make(map[string]IOStreamHandler),
@@ -118,6 +130,19 @@ func NewInteropServer(cfg ServerConfig) (*InteropServer, error) {
 // Addr returns the host:port address of the gRPC server.
 func (s *InteropServer) Addr() string {
 	return s.listener.Addr().String()
+}
+
+// Port returns the TCP port of the gRPC server.
+func (s *InteropServer) Port() int {
+	if tcpAddr, ok := s.listener.Addr().(*net.TCPAddr); ok {
+		return tcpAddr.Port
+	}
+	_, portStr, err := net.SplitHostPort(s.listener.Addr().String())
+	if err != nil {
+		return 0
+	}
+	p, _ := strconv.Atoi(portStr)
+	return p
 }
 
 // Stop stops the gRPC server cleanly.
@@ -174,10 +199,33 @@ func (s *InteropServer) checkAuth(ctx context.Context, rpcName string) error {
 		return status.Error(codes.Unauthenticated, msg)
 	}
 
+	authVals := md.Get(":authority")
+	authHeader := ""
+	if len(authVals) > 0 {
+		authHeader = strings.TrimSpace(authVals[0])
+	}
+
 	s.mu.Lock()
 	s.authCounts[rpcName]++
+	if authHeader != "" {
+		s.authorities[rpcName] = append(s.authorities[rpcName], authHeader)
+	}
 	s.mu.Unlock()
 	return nil
+}
+
+// Authorities returns all observed HTTP/2 `:authority` values for the given RPC.
+func (s *InteropServer) Authorities(rpcName string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.authorities[rpcName]...)
+}
+
+// HostCount returns the number of ReportSystemInfo2 calls received.
+func (s *InteropServer) HostCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.hosts)
 }
 
 func (s *InteropServer) ReportSystemInfo2(ctx context.Context, host *pb.Host) (*pb.Uint64Receipt, error) {

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import ipaddress
 import json
 import os
 import re
@@ -14,6 +15,8 @@ from typing import Any
 from urllib.parse import urlparse
 
 import yaml
+
+from .doh import DEFAULT_DOH_SERVERS
 
 # Exact upstream config.yml / ReportConfig JSON snake_case keys.
 UPSTREAM_CONFIG_KEYS: tuple[str, ...] = (
@@ -44,6 +47,16 @@ UPSTREAM_CONFIG_KEYS: tuple[str, ...] = (
     "use_atomgit_to_upgrade",
 )
 
+# SDK-extension stealth transport keys (excluded from ReportConfig / upstream JSON).
+STEALTH_CONFIG_KEYS: tuple[str, ...] = (
+    "doh",
+    "doh_servers",
+    "doh_fallback_system_dns",
+    "hide_sni",
+    "sni",
+    "sni_fallback",
+)
+
 _BOOL_KEYS: frozenset[str] = frozenset(
     {
         "debug",
@@ -61,6 +74,10 @@ _BOOL_KEYS: frozenset[str] = frozenset(
         "disable_force_update",
         "use_gitee_to_upgrade",
         "use_atomgit_to_upgrade",
+        "doh",
+        "doh_fallback_system_dns",
+        "hide_sni",
+        "sni_fallback",
     }
 )
 
@@ -77,6 +94,7 @@ _LIST_STR_KEYS: frozenset[str] = frozenset(
         "custom_ip_api",
         "hard_drive_partition_allowlist",
         "dns",
+        "doh_servers",
     }
 )
 
@@ -87,6 +105,7 @@ _UUID_RE = re.compile(
 )
 
 _BASE62_32_RE = re.compile(r"^[0-9A-Za-z]{32}$")
+_DNS_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 
 
 class ConfigValidationError(ValueError):
@@ -224,9 +243,48 @@ def _validate_host_port(entry: str, field_name: str) -> None:
         raise ConfigValidationError(f"port out of range in {field_name} entry: {entry!r}")
 
 
+def _validate_sni_hostname(sni: str) -> str:
+    """Validate optional custom decoy SNI hostname (no scheme/port/whitespace/IP literal)."""
+    cleaned = sni.strip()
+    if not cleaned:
+        return ""
+    if (
+        "://" in cleaned
+        or ":" in cleaned
+        or "/" in cleaned
+        or "?" in cleaned
+        or "#" in cleaned
+        or any(ch.isspace() for ch in cleaned)
+    ):
+        raise ConfigValidationError(
+            f"sni must be a bare DNS hostname without scheme, port, or whitespace, got: {sni!r}"
+        )
+    is_ip = False
+    try:
+        ipaddress.ip_address(cleaned.strip("[]"))
+        is_ip = True
+    except ValueError:
+        is_ip = False
+    if is_ip:
+        raise ConfigValidationError(
+            f"sni must be a DNS hostname, not an IP literal (RFC 6066): {sni!r}"
+        )
+    stripped_dot = cleaned.rstrip(".")
+    if not stripped_dot or len(stripped_dot) > 253:
+        raise ConfigValidationError(f"sni hostname length invalid: {sni!r}")
+    try:
+        ascii_name = stripped_dot.encode("idna").decode("ascii")
+    except UnicodeError as exc:
+        raise ConfigValidationError(f"invalid IDNA sni hostname {sni!r}: {exc}") from exc
+    for label in ascii_name.split("."):
+        if not _DNS_LABEL_RE.match(label):
+            raise ConfigValidationError(f"invalid DNS label in sni hostname: {sni!r}")
+    return cleaned
+
+
 @dataclass
 class AgentConfig:
-    """Full Nezha agent configuration matching ``docs/SPEC.md``."""
+    """Full Nezha agent configuration matching ``docs/SPEC.md`` & ``docs/STEALTH_SPEC.md``."""
 
     server: str = ""
     client_secret: str = ""
@@ -253,6 +311,14 @@ class AgentConfig:
     self_update_period: int = 0
     use_gitee_to_upgrade: bool = False
     use_atomgit_to_upgrade: bool = False
+
+    # SDK stealth transport extensions (excluded from ReportConfig / upstream JSON)
+    doh: bool = True
+    doh_servers: list[str] = field(default_factory=lambda: list(DEFAULT_DOH_SERVERS))
+    doh_fallback_system_dns: bool = True
+    hide_sni: bool = True
+    sni: str = ""
+    sni_fallback: bool = False
 
     # SDK-only extensions (never serialized into upstream config.yml / ReportConfig)
     agent_version: str = "v2.4.0"
@@ -356,8 +422,33 @@ class AgentConfig:
         if self.reload_delay < 0:
             raise ConfigValidationError("reload_delay must be >= 0")
 
+        # Validate stealth transport fields
+        self.doh = _parse_bool(self.doh, "doh")
+        self.doh_fallback_system_dns = _parse_bool(
+            self.doh_fallback_system_dns, "doh_fallback_system_dns"
+        )
+        self.hide_sni = _parse_bool(self.hide_sni, "hide_sni")
+        self.sni_fallback = _parse_bool(self.sni_fallback, "sni_fallback")
+
+        if not isinstance(self.doh_servers, list):
+            raise ConfigValidationError("doh_servers must be a list of https:// URLs")
+        cleaned_doh: list[str] = []
+        for entry in self.doh_servers:
+            url_str = str(entry).strip()
+            parsed = urlparse(url_str)
+            if parsed.scheme != "https" or not parsed.netloc:
+                raise ConfigValidationError(
+                    f"doh_servers entry must be a valid https:// URL, got: {entry!r}"
+                )
+            cleaned_doh.append(url_str)
+        self.doh_servers = cleaned_doh if cleaned_doh else list(DEFAULT_DOH_SERVERS)
+
+        if not isinstance(self.sni, str):
+            raise ConfigValidationError(f"sni must be a string, got: {self.sni!r}")
+        self.sni = _validate_sni_hostname(self.sni)
+
     def to_upstream_dict(self) -> dict[str, Any]:
-        """Serialize all upstream config keys as exact snake_case dict."""
+        """Serialize ONLY the 25 upstream config keys as exact snake_case dict."""
         return {
             "server": self.server,
             "client_secret": self.client_secret,
@@ -386,11 +477,38 @@ class AgentConfig:
             "use_atomgit_to_upgrade": bool(self.use_atomgit_to_upgrade),
         }
 
-    def apply_mapping(self, data: Mapping[str, Any]) -> None:
+    def to_local_yaml_dict(self) -> dict[str, Any]:
+        """Serialize upstream keys plus any non-default stealth fields for local YAML persistence."""
+        out = self.to_upstream_dict()
+        if self.doh is not True:
+            out["doh"] = bool(self.doh)
+        if list(self.doh_servers) != list(DEFAULT_DOH_SERVERS):
+            out["doh_servers"] = list(self.doh_servers)
+        if self.doh_fallback_system_dns is not True:
+            out["doh_fallback_system_dns"] = bool(self.doh_fallback_system_dns)
+        if self.hide_sni is not True:
+            out["hide_sni"] = bool(self.hide_sni)
+        if self.sni != "":
+            out["sni"] = self.sni
+        if self.sni_fallback is not False:
+            out["sni_fallback"] = bool(self.sni_fallback)
+        return out
+
+    def apply_mapping(
+        self,
+        data: Mapping[str, Any],
+        *,
+        allow_stealth: bool = True,
+    ) -> None:
         """Overlay a dictionary of snake_case config keys onto this instance."""
+        allowed = (
+            set(UPSTREAM_CONFIG_KEYS) | set(STEALTH_CONFIG_KEYS)
+            if allow_stealth
+            else set(UPSTREAM_CONFIG_KEYS)
+        )
         for key, value in data.items():
             norm_key = str(key).strip().lower()
-            if norm_key not in UPSTREAM_CONFIG_KEYS:
+            if norm_key not in allowed:
                 continue
             if value is None:
                 continue
@@ -411,10 +529,10 @@ class AgentConfig:
         env: Mapping[str, str] | None = None,
         env_prefix: str = "NZ_",
     ) -> None:
-        """Overlay ``NZ_*`` environment variables onto this config."""
+        """Overlay ``NZ_*`` environment variables (upstream + stealth) onto this config."""
         source = os.environ if env is None else env
         prefix_upper = env_prefix.upper()
-        for key in UPSTREAM_CONFIG_KEYS:
+        for key in UPSTREAM_CONFIG_KEYS + STEALTH_CONFIG_KEYS:
             env_name = f"{prefix_upper}{key.upper()}"
             if env_name not in source:
                 continue
@@ -522,7 +640,7 @@ def save_config(config: AgentConfig, path: str | Path) -> None:
                 pass
 
     content = yaml.safe_dump(
-        config.to_upstream_dict(),
+        config.to_local_yaml_dict(),
         sort_keys=False,
         allow_unicode=True,
         default_flow_style=False,

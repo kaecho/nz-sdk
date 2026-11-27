@@ -1,9 +1,15 @@
+import dns from 'node:dns';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import tls from 'node:tls';
 import * as grpc from '@grpc/grpc-js';
 import * as protoLoader from '@grpc/proto-loader';
+import {
+  DoHResolver,
+  LoopbackTlsBridge,
+  shouldBypassDoH,
+} from './transport/index.js';
 import type {
   GeoIPInfo,
   HostInfo,
@@ -215,21 +221,243 @@ export function createAuthMetadata(clientSecret: string, uuid: string): grpc.Met
   return metadata;
 }
 
-function extractTargetHost(server: string): string {
+export interface ParsedServerEndpoint {
+  host: string;
+  port: number;
+  authority: string;
+}
+
+export function formatHostPort(host: string, port: number): string {
+  const clean = host.replace(/^\[|\]$/g, '');
+  return net.isIPv6(clean) ? `[${clean}]:${port}` : `${clean}:${port}`;
+}
+
+export function parseServerEndpoint(
+  server: string,
+  defaultPort: number
+): ParsedServerEndpoint {
   let target = server.trim();
   const schemeIdx = target.indexOf(':///');
   if (schemeIdx >= 0) {
     target = target.slice(schemeIdx + 4);
   }
+
+  let host: string;
+  let port = defaultPort;
+
   if (target.startsWith('[')) {
     const close = target.indexOf(']');
-    if (close > 0) return target.slice(1, close);
+    if (close < 0) {
+      throw new Error(`Invalid IPv6 server address: ${server}`);
+    }
+    host = target.slice(1, close);
+    const rest = target.slice(close + 1);
+    if (rest.startsWith(':')) {
+      const parsedPort = Number(rest.slice(1));
+      if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+        throw new Error(`Invalid port in server address: ${server}`);
+      }
+      port = parsedPort;
+    }
+  } else {
+    const lastColon = target.lastIndexOf(':');
+    if (lastColon > 0 && target.indexOf(':') === lastColon) {
+      host = target.slice(0, lastColon);
+      const parsedPort = Number(target.slice(lastColon + 1));
+      if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+        throw new Error(`Invalid port in server address: ${server}`);
+      }
+      port = parsedPort;
+    } else {
+      host = target;
+    }
   }
-  const lastColon = target.lastIndexOf(':');
-  if (lastColon > 0 && target.indexOf(':') === lastColon) {
-    return target.slice(0, lastColon);
+
+  return {
+    host,
+    port,
+    authority: formatHostPort(host, port),
+  };
+}
+
+function extractTargetHost(server: string): string {
+  try {
+    return parseServerEndpoint(server, 443).host;
+  } catch {
+    return server.trim();
   }
-  return target;
+}
+
+export interface StealthNezhaConnection {
+  client: NezhaServiceClient;
+  bridge: LoopbackTlsBridge | null;
+  close(): Promise<void>;
+}
+
+async function resolveSystemDnsIps(hostname: string): Promise<string[]> {
+  const results = await dns.promises.lookup(hostname, { all: true, verbatim: false });
+  const v4: string[] = [];
+  const v6: string[] = [];
+  const seen = new Set<string>();
+  for (const r of results) {
+    if (seen.has(r.address)) continue;
+    seen.add(r.address);
+    if (r.family === 4) v4.push(r.address);
+    else if (r.family === 6) v6.push(r.address);
+  }
+  return [...v4, ...v6];
+}
+
+/**
+ * Creates a gRPC NezhaService connection following the STEALTH_SPEC §2.3 Connection Mode Decision Matrix:
+ * - tls=false + doh=true (domain): resolve via DoH -> plaintext channel to IP with grpc.default_authority
+ * - tls=true + any stealth/DoH/insecure_tls/IP/custom-CA: LoopbackTlsBridge -> plaintext loopback with grpc.default_authority
+ * - tls=true + all stealth/DoH opted out (non-IP domain): direct secure channel
+ */
+export async function createStealthNezhaConnection(
+  config: ResolvedAgentConfig,
+  dohResolver: DoHResolver,
+  logger?: Logger
+): Promise<StealthNezhaConnection> {
+  const { NezhaService } = loadNezhaProto();
+  const baseOptions: grpc.ChannelOptions = {
+    'grpc.max_receive_message_length': 4 * 1024 * 1024,
+    'grpc.max_send_message_length': 4 * 1024 * 1024,
+  };
+
+  const endpoint = parseServerEndpoint(config.server, config.tls ? 443 : 80);
+
+  if (!config.tls) {
+    if (config.doh && !shouldBypassDoH(endpoint.host)) {
+      const ips = await dohResolver.resolve(endpoint.host);
+      const targetAddr = formatHostPort(ips[0], endpoint.port);
+      const client = new NezhaService(targetAddr, grpc.credentials.createInsecure(), {
+        ...baseOptions,
+        'grpc.default_authority': endpoint.authority,
+      });
+      return {
+        client,
+        bridge: null,
+        async close() {
+          try {
+            client.close();
+          } catch {
+            // ignore
+          }
+        },
+      };
+    }
+
+    const client = new NezhaService(
+      config.server,
+      grpc.credentials.createInsecure(),
+      baseOptions
+    );
+    return {
+      client,
+      bridge: null,
+      async close() {
+        try {
+          client.close();
+        } catch {
+          // ignore
+        }
+      },
+    };
+  }
+
+  // TLS enabled
+  const isIpHost = net.isIP(endpoint.host) !== 0;
+  const needsBridge =
+    config.hide_sni ||
+    config.sni.length > 0 ||
+    config.doh ||
+    config.insecure_tls ||
+    isIpHost ||
+    config.rootCertificates !== undefined;
+
+  if (!needsBridge) {
+    const client = new NezhaService(
+      config.server,
+      grpc.credentials.createSsl(),
+      baseOptions
+    );
+    return {
+      client,
+      bridge: null,
+      async close() {
+        try {
+          client.close();
+        } catch {
+          // ignore
+        }
+      },
+    };
+  }
+
+  if (config.insecure_tls) {
+    const msg =
+      'WARNING: insecure_tls is enabled; TLS certificate verification is disabled. Do not use in untrusted networks.';
+    if (logger) {
+      logger.warn(msg);
+    } else {
+      console.warn(`[nz-sdk] ${msg}`);
+    }
+  }
+
+  const resolveIps = async (): Promise<string[]> => {
+    if (isIpHost) {
+      return [endpoint.host];
+    }
+    if (config.doh) {
+      return dohResolver.resolve(endpoint.host);
+    }
+    return resolveSystemDnsIps(endpoint.host);
+  };
+
+  const bridge = new LoopbackTlsBridge({
+    realHost: endpoint.host,
+    remotePort: endpoint.port,
+    resolveIps,
+    onAllIpsFailed: () => {
+      if (config.doh && !isIpHost) {
+        dohResolver.invalidate(endpoint.host);
+      }
+    },
+    hideSni: config.hide_sni,
+    sni: config.sni,
+    sniFallback: config.sni_fallback,
+    insecureTls: config.insecure_tls,
+    rootCertificates: config.rootCertificates,
+    logger,
+  });
+
+  await bridge.start();
+
+  const client = new NezhaService(
+    bridge.address,
+    grpc.credentials.createInsecure(),
+    {
+      ...baseOptions,
+      'grpc.default_authority': endpoint.authority,
+    }
+  );
+
+  let closed = false;
+  return {
+    client,
+    bridge,
+    async close() {
+      if (closed) return;
+      closed = true;
+      try {
+        client.close();
+      } catch {
+        // ignore
+      }
+      await bridge.close();
+    },
+  };
 }
 
 export function createChannelCredentials(

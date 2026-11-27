@@ -21,6 +21,7 @@ from .client import (
     task_response_to_proto,
 )
 from .config import AgentConfig
+from .doh import DoHResolver
 from .metrics.collector import PsutilCollector
 from .metrics.geoip import select_primary_ip
 from .tasks import (
@@ -30,6 +31,7 @@ from .tasks import (
     TaskDispatcher,
     UpgradeHook,
 )
+from .tasks.probes import _split_host_port
 from .types import (
     GeoIPInfo,
     HostInfo,
@@ -78,6 +80,7 @@ class NezhaAgent:
         on_upgrade: UpgradeHook | None = None,
         host_report_interval: float = DEFAULT_HOST_REPORT_INTERVAL,
         root_certificates: bytes | None = None,
+        doh_resolver: DoHResolver | None = None,
     ) -> None:
         cfg = config.clone()
         cfg.ensure_uuid()
@@ -87,6 +90,16 @@ class NezhaAgent:
         self._collector: SystemCollector = collector if collector is not None else PsutilCollector()
         self._host_report_interval = host_report_interval
         self._root_certificates = root_certificates
+        self._custom_doh_resolver = doh_resolver
+        self._doh_resolver: DoHResolver = (
+            doh_resolver
+            if doh_resolver is not None
+            else DoHResolver(
+                cfg.doh_servers,
+                fallback_system_dns=cfg.doh_fallback_system_dns,
+                root_certificates=root_certificates,
+            )
+        )
 
         self._on_connected = on_connected
         self._on_disconnected = on_disconnected
@@ -164,6 +177,12 @@ class NezhaAgent:
         self._config = new_cfg.clone()
         self._geoip_reported = False
         self._last_primary_ip = ""
+        if self._custom_doh_resolver is None:
+            self._doh_resolver = DoHResolver(
+                self._config.doh_servers,
+                fallback_system_dns=self._config.doh_fallback_system_dns,
+                root_certificates=self._root_certificates,
+            )
         if self._config.debug:
             logging.getLogger("nz_sdk").setLevel(logging.DEBUG)
         await _call_hook(self._on_config_reload, self._config)
@@ -352,6 +371,13 @@ class NezhaAgent:
             tls=cfg.tls,
             insecure_tls=cfg.insecure_tls,
             root_certificates=self._root_certificates,
+            doh=cfg.doh,
+            doh_servers=cfg.doh_servers,
+            doh_fallback_system_dns=cfg.doh_fallback_system_dns,
+            hide_sni=cfg.hide_sni,
+            sni=cfg.sni,
+            sni_fallback=cfg.sni_fallback,
+            doh_resolver=self._doh_resolver,
         )
 
         task_stream: Any = None
@@ -364,7 +390,15 @@ class NezhaAgent:
 
         try:
             # Step 3 & 4: Collect initial Host BEFORE 10s ReportSystemInfo2 timeout
-            _, boot_time = await self._report_host_info(client, cfg)
+            try:
+                _, boot_time = await self._report_host_info(client, cfg)
+            except Exception:
+                try:
+                    host_only, _ = _split_host_port(cfg.server)
+                    self._doh_resolver.invalidate(host_only)
+                except ValueError:
+                    pass
+                raise
             self._connected = True
             await _call_hook(self._on_connected, boot_time)
 

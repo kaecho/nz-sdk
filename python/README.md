@@ -3,6 +3,7 @@
 Wire-compatible native Python SDK and drop-in CLI implementation of [`nezhahq/agent`](https://github.com/nezhahq/agent) for [Nezha Monitoring](https://github.com/nezhahq/nezha).
 
 - **Full gRPC protocol parity** across all 6 `proto.NezhaService` RPCs (`ReportSystemInfo2`, `ReportSystemInfo`, `ReportSystemState`, `RequestTask`, `IOStream`, `ReportGeoIP`)
+- **Stealth Transport (Default-On)**: RFC 8484 binary DNS-over-HTTPS (`doh=True` with IP-based resolvers) and Hidden SNI (`hide_sni=True` omitting TLS ClientHello extension `0x0000`, optional decoy `sni`, full CA + RFC 6125 real-host verification, and opt-in `sni_fallback`)
 - **All 20 `TaskType`s**: HTTP/ICMP/TCP probes, shell commands, remote config reload & server transfer, MCP RPCs (`Exec`, `FsList`, `FsRead`, `FsWrite`, `FsDelete`, `FsTransfer`), and `IOStream` sub-protocols (`TerminalGRPC`, `NAT`, File Manager v1+v2)
 - **Async-first SDK** (`asyncio` + `grpc.aio`) with a thread-backed synchronous wrapper (`SyncNezhaAgent`), custom collector hooks, task handler overrides, and lifecycle callbacks
 - **Drop-in CLI** (`nz-agent` / `python -m nz_sdk`) compatible with `config.yml` and `NZ_*` environment variables

@@ -1,0 +1,26 @@
+export {
+  DEFAULT_DOH_SERVERS,
+  DNS_TYPE_A,
+  DNS_TYPE_AAAA,
+  DNS_TYPE_CNAME,
+  DNS_TYPE_HTTPS,
+  DoHResolutionError,
+  DoHResolver,
+  decodeDnsName,
+  encodeDnsQuery,
+  normalizeHostname,
+  parseDnsResponse,
+  shouldBypassDoH,
+  type DnsAddressRecord,
+  type DoHResolverOptions,
+  type HttpsSvcRecord,
+  type ParsedDnsResponse,
+} from './doh.js';
+export {
+  LoopbackTlsBridge,
+  isCaTrustError,
+  isHostnameMismatchError,
+  isSniFallbackEligibleError,
+  isTcpConnectError,
+  type LoopbackTlsBridgeOptions,
+} from './tls-bridge.js';

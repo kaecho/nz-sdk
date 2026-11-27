@@ -83,13 +83,37 @@ export interface AgentConfig {
   reloadDelayMs?: number;
   /** Optional YAML config file path for persistence. */
   configPath?: string;
+  /** Enable RFC 8484 DNS over HTTPS for server resolution (default true). */
+  doh?: boolean;
+  /** Custom HTTPS DoH endpoints (default IP-based Cloudflare/Google/AliDNS/DNSPod). */
+  doh_servers?: string[];
+  /** Fall back to system DNS with warning when all DoH servers fail (default true). */
+  doh_fallback_system_dns?: boolean;
+  /** Omit TLS ClientHello SNI extension (0x0000) by default (default true). */
+  hide_sni?: boolean;
+  /** Optional custom/decoy TLS SNI hostname (overrides hide_sni when non-empty; cert still verified against real server host). */
+  sni?: string;
+  /** Opt-in retry with real SNI on handshake alert/EOF or hostname mismatch (default false, fail-closed). */
+  sni_fallback?: boolean;
+  /** Optional custom root CA PEM certificates for TLS bridge & DoH HTTPS requests (omit to use system CAs + NODE_EXTRA_CA_CERTS). */
+  rootCertificates?: Buffer | string | ReadonlyArray<Buffer | string>;
 }
 
-export interface ResolvedAgentConfig extends UpstreamAgentConfig {
+export interface StealthConfig {
+  doh: boolean;
+  doh_servers: string[];
+  doh_fallback_system_dns: boolean;
+  hide_sni: boolean;
+  sni: string;
+  sni_fallback: boolean;
+}
+
+export interface ResolvedAgentConfig extends UpstreamAgentConfig, StealthConfig {
   agentVersion: string;
   reconnectDelayMs: number;
   reloadDelayMs: number;
   configPath?: string;
+  rootCertificates?: Buffer | string | ReadonlyArray<Buffer | string>;
 }
 
 export interface HostInfo {

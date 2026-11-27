@@ -395,6 +395,12 @@ func RunSuite(ctx context.Context, srv *InteropServer, opts SuiteOptions) ([]Che
 				return "", fmt.Errorf("ReportConfig JSON missing key %q", k)
 			}
 		}
+		// STEALTH_SPEC.md §5: SDK-only stealth keys MUST NEVER leak into ReportConfig!
+		for _, forbidden := range []string{"doh", "doh_servers", "doh_fallback_system_dns", "hide_sni", "sni", "sni_fallback"} {
+			if _, leaked := cfgMap[forbidden]; leaked {
+				return "", fmt.Errorf("ReportConfig JSON leaked SDK-only stealth key %q", forbidden)
+			}
+		}
 
 		// ApplyConfig MUST reject client_secret mutation
 		resSecretMut, err := srv.SendTaskAndWait(c, &pb.Task{

@@ -18,6 +18,7 @@ import {
 
 export interface RecordedAuthHeaders {
   method: string;
+  host: string;
   clientSecretHyphen: string | undefined;
   clientUuidHyphen: string | undefined;
   clientSecretUnderscore: string | undefined;
@@ -124,7 +125,7 @@ export class MockNezhaServer {
         call: grpc.ServerUnaryCall<ProtoHost, ProtoReceipt>,
         callback: grpc.sendUnaryData<ProtoReceipt>
       ) => {
-        if (!this.checkAuth('ReportSystemInfo', call.metadata, callback)) return;
+        if (!this.checkAuth('ReportSystemInfo', call.getHost(), call.metadata, callback)) return;
         this.receivedHosts.push(call.request);
         callback(null, { proced: true });
       },
@@ -133,7 +134,7 @@ export class MockNezhaServer {
         call: grpc.ServerUnaryCall<ProtoHost, ProtoUint64Receipt>,
         callback: grpc.sendUnaryData<ProtoUint64Receipt>
       ) => {
-        if (!this.checkAuth('ReportSystemInfo2', call.metadata, callback)) return;
+        if (!this.checkAuth('ReportSystemInfo2', call.getHost(), call.metadata, callback)) return;
         this.receivedHosts.push(call.request);
         callback(null, { data: this.dashboardBootTime.toString() });
       },
@@ -142,7 +143,7 @@ export class MockNezhaServer {
         call: grpc.ServerUnaryCall<ProtoGeoIP, ProtoGeoIP>,
         callback: grpc.sendUnaryData<ProtoGeoIP>
       ) => {
-        if (!this.checkAuth('ReportGeoIP', call.metadata, callback)) return;
+        if (!this.checkAuth('ReportGeoIP', call.getHost(), call.metadata, callback)) return;
         this.receivedGeoIPs.push(call.request);
         callback(null, {
           use6: false,
@@ -313,13 +314,18 @@ export class MockNezhaServer {
     });
   }
 
-  private recordHeaders(method: string, metadata: grpc.Metadata): RecordedAuthHeaders {
+  private recordHeaders(
+    method: string,
+    host: string,
+    metadata: grpc.Metadata
+  ): RecordedAuthHeaders {
     const getFirst = (key: string): string | undefined => {
       const vals = metadata.get(key);
       return vals.length > 0 ? String(vals[0]) : undefined;
     };
     const rec: RecordedAuthHeaders = {
       method,
+      host,
       clientSecretHyphen: getFirst('client-secret'),
       clientUuidHyphen: getFirst('client-uuid'),
       clientSecretUnderscore: getFirst('client_secret'),
@@ -339,10 +345,11 @@ export class MockNezhaServer {
 
   private checkAuth<Res>(
     method: string,
+    host: string,
     metadata: grpc.Metadata,
     callback: grpc.sendUnaryData<Res>
   ): boolean {
-    const rec = this.recordHeaders(method, metadata);
+    const rec = this.recordHeaders(method, host, metadata);
     if (!this.isAuthorized(rec)) {
       callback({
         code: grpc.status.UNAUTHENTICATED,
@@ -357,7 +364,7 @@ export class MockNezhaServer {
     method: string,
     call: grpc.ServerDuplexStream<Req, Res>
   ): boolean {
-    const rec = this.recordHeaders(method, call.metadata);
+    const rec = this.recordHeaders(method, call.getHost(), call.metadata);
     if (!this.isAuthorized(rec)) {
       call.emit('error', {
         code: grpc.status.UNAUTHENTICATED,

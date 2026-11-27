@@ -69,6 +69,44 @@ def build_parser() -> argparse.ArgumentParser:
         help="Skip TLS certificate verification (insecure)",
     )
     parser.add_argument(
+        "--doh",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable RFC 8484 DNS-over-HTTPS for server resolution (default: enabled)",
+    )
+    parser.add_argument(
+        "--doh-server",
+        dest="doh_servers",
+        action="append",
+        default=None,
+        help="Custom https:// RFC 8484 DoH resolver URL (repeatable)",
+    )
+    parser.add_argument(
+        "--doh-fallback",
+        dest="doh_fallback_system_dns",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Allow/forbid fallback to system DNS if all DoH resolvers fail (default: enabled)",
+    )
+    parser.add_argument(
+        "--hide-sni",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Omit TLS ClientHello SNI extension (0x0000) while verifying real host cert (default: enabled)",
+    )
+    parser.add_argument(
+        "--sni",
+        type=str,
+        default=None,
+        help="Send a custom decoy/fronting SNI hostname (overrides --hide-sni; cert still verified against real host)",
+    )
+    parser.add_argument(
+        "--sni-fallback",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Opt-in retry with real SNI on handshake alert/EOF or cert hostname mismatch (default: disabled)",
+    )
+    parser.add_argument(
         "-d",
         "--debug",
         action="store_true",
@@ -188,6 +226,12 @@ def resolve_cli_config(args: argparse.Namespace) -> AgentConfig:
         "uuid",
         "tls",
         "insecure_tls",
+        "doh",
+        "doh_servers",
+        "doh_fallback_system_dns",
+        "hide_sni",
+        "sni",
+        "sni_fallback",
         "debug",
         "report_delay",
         "ip_report_period",

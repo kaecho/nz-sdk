@@ -4,7 +4,7 @@ import { validateConfig } from './config.js';
 import { DefaultSystemCollector, GeoIPState } from './metrics/index.js';
 import {
   createAuthMetadata,
-  createNezhaClient,
+  createStealthNezhaConnection,
   decodeTask,
   encodeGeoIP,
   encodeHost,
@@ -18,7 +18,9 @@ import {
   type ProtoTask,
   type ProtoTaskResult,
   type ProtoUint64Receipt,
+  type StealthNezhaConnection,
 } from './proto.js';
+import { DoHResolver } from './transport/index.js';
 import {
   ConfigReloadController,
   dispatchIOStreamTask,
@@ -174,6 +176,7 @@ export class NezhaAgent extends EventEmitter {
   private readonly logger: Logger;
   private readonly reloadController: ConfigReloadController;
   private readonly geoipState = new GeoIPState();
+  private dohResolver: DoHResolver;
 
   private started = false;
   private stopping = false;
@@ -191,20 +194,34 @@ export class NezhaAgent extends EventEmitter {
     this.options = options;
     this.collector = options.collector ?? new DefaultSystemCollector();
 
+    this.logger =
+      options.logger ??
+      createDefaultLogger(() =>
+        this.reloadController ? this.reloadController.getConfig().debug : resolved.debug
+      );
+
+    this.dohResolver = this.createDohResolver(resolved);
+
     this.reloadController = new ConfigReloadController({
       initialConfig: resolved,
       onConfigSave: options.onConfigSave,
       onReloadCommitted: (nextConfig) => {
+        this.dohResolver = this.createDohResolver(nextConfig);
         this.geoipState.resetForDashboardRestart();
         this.emit('configReload', nextConfig);
         this.triggerSessionReload();
       },
-      logger: undefined,
+      logger: this.logger,
     });
+  }
 
-    this.logger =
-      options.logger ??
-      createDefaultLogger(() => this.reloadController.getConfig().debug);
+  private createDohResolver(cfg: ResolvedAgentConfig): DoHResolver {
+    return new DoHResolver({
+      servers: cfg.doh_servers,
+      fallbackSystemDns: cfg.doh_fallback_system_dns,
+      rootCertificates: cfg.rootCertificates,
+      logger: this.logger,
+    });
   }
 
   getConfig(): ResolvedAgentConfig {
@@ -355,8 +372,9 @@ export class NezhaAgent extends EventEmitter {
   private async runSingleSession(sessionAbort: AbortController): Promise<void> {
     // 1. Snapshot connection tuple atomically so credentials & TLS mode match one config generation
     const snapshot = this.getConfig();
-    const client = createNezhaClient(snapshot, this.logger);
 
+    let conn: StealthNezhaConnection | null = null;
+    let client: NezhaServiceClient | null = null;
     let stateStream: grpc.ClientDuplexStream<ProtoState, ProtoReceipt> | null = null;
     let taskStream: grpc.ClientDuplexStream<ProtoTaskResult, ProtoTask> | null = null;
     let stateSerializer: StreamWriteSerializer<ProtoState> | null = null;
@@ -378,8 +396,25 @@ export class NezhaAgent extends EventEmitter {
         return;
       }
 
-      // 3. Call unary ReportSystemInfo2 with 10s deadline
-      const bootTime = await this.callReportSystemInfo2(client, initialHost, snapshot);
+      // 3. Establish transport (DoH + Loopback TLS bridge when active) and call unary ReportSystemInfo2 with 10s deadline
+      conn = await createStealthNezhaConnection(snapshot, this.dohResolver, this.logger);
+      client = conn.client;
+      if (sessionAbort.signal.aborted) {
+        return;
+      }
+
+      let bootTime: bigint;
+      try {
+        bootTime = await this.callReportSystemInfo2(client, initialHost, snapshot);
+      } catch (rpcErr) {
+        if (conn.bridge?.lastError) {
+          const baseMsg = rpcErr instanceof Error ? rpcErr.message : String(rpcErr);
+          const wrapped = new Error(`${baseMsg} (${conn.bridge.lastError.message})`);
+          (wrapped as { cause?: unknown }).cause = conn.bridge.lastError;
+          throw wrapped;
+        }
+        throw rpcErr;
+      }
       const keepGeoReported =
         this.geoipState.reported &&
         this.prevDashboardBootTime > 0n &&
@@ -417,7 +452,7 @@ export class NezhaAgent extends EventEmitter {
             const cfg = this.getConfig();
             // Collect BEFORE starting 10s RPC deadline
             const host = await this.collector.collectHost(cfg);
-            if (sessionAbort.signal.aborted) return;
+            if (sessionAbort.signal.aborted || !client) return;
             const newBoot = await this.callReportSystemInfo2(client, host, snapshot);
             lastHostReportAtMs = Date.now();
             if (this.prevDashboardBootTime > 0n && newBoot !== this.prevDashboardBootTime) {
@@ -446,7 +481,7 @@ export class NezhaAgent extends EventEmitter {
             const probed = this.collector.collectGeoIP
               ? await this.collector.collectGeoIP(cfg)
               : null;
-            if (sessionAbort.signal.aborted) return;
+            if (sessionAbort.signal.aborted || !client) return;
 
             const decision = this.geoipState.evaluateProbe(probed, Date.now());
             if (!decision.shouldReport || !decision.payload) {
@@ -525,6 +560,7 @@ export class NezhaAgent extends EventEmitter {
                 }
                 return;
               }
+              if (!client) return;
               await dispatchIOStreamTask(task, this.getConfig(), {
                 client,
                 createMetadata: () =>
@@ -722,10 +758,14 @@ export class NezhaAgent extends EventEmitter {
       } catch {
         // ignore
       }
-      try {
-        client.close();
-      } catch {
-        // ignore
+      if (conn) {
+        await conn.close().catch(() => {});
+      } else {
+        try {
+          client?.close();
+        } catch {
+          // ignore
+        }
       }
 
       if (this.connected) {

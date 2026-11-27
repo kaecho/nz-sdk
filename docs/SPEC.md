@@ -87,6 +87,8 @@ Server authentication rules (`nezhahq/nezha/service/rpc/auth.go`):
    - `server` format is `host:port` (e.g., `data.example.com:443` or `127.0.0.1:8008`). Do NOT strip port; gRPC targets expect `host:port` (or `ipv6:port` bracketed `[::1]:8008`). In Go, default resolver scheme is `"passthrough"`.
 
 2. **Connection Session Lifecycle (`cmd/agent/main.go`, `connection_session.go`)**:
+
+> **Stealth Transport Extension (DoH & Hidden SNI)**: By default, both Python and Node.js SDKs resolve non-IP/non-localhost `server` hostnames via IP-based RFC 8484 DoH (`doh: true`) and omit the TLS ClientHello SNI extension (`hide_sni: true`) using an in-process loopback TLS bridge while preserving HTTP/2 `:authority` and strict real-hostname X.509 verification. See [`docs/STEALTH_SPEC.md`](STEALTH_SPEC.md) for the complete stealth transport specification, config/CLI keys, and verification contract.
    ```
    Loop until stopped:
      1. Snapshot connection tuple (server, tls, insecure_tls, client_secret, uuid) atomically
