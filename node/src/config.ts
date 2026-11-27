@@ -5,6 +5,7 @@ import path from 'node:path';
 import YAML from 'yaml';
 import { isValidUuid } from './proto.js';
 import { DEFAULT_DOH_SERVERS } from './transport/doh.js';
+import { decodeEchConfigBase64 } from './transport/ech-config.js';
 import type {
   AgentConfig,
   ResolvedAgentConfig,
@@ -23,6 +24,8 @@ export const STEALTH_CONFIG_KEYS: ReadonlyArray<keyof StealthConfig> = [
   'hide_sni',
   'sni',
   'sni_fallback',
+  'ech',
+  'ech_config',
 ] as const;
 
 export const UPSTREAM_CONFIG_KEYS: ReadonlyArray<keyof UpstreamAgentConfig> = [
@@ -73,6 +76,7 @@ const BOOLEAN_KEYS = new Set<keyof UpstreamAgentConfig | keyof StealthConfig>([
   'doh_fallback_system_dns',
   'hide_sni',
   'sni_fallback',
+  'ech',
 ]);
 
 const NUMBER_KEYS = new Set<keyof UpstreamAgentConfig>([
@@ -331,6 +335,17 @@ export function validateConfig(input: AgentConfig): ResolvedAgentConfig {
   const sniRaw = input.sni === undefined ? '' : String(input.sni);
   const sni = validateSniHostname(sniRaw);
 
+  const echConfigRaw = input.ech_config === undefined ? '' : String(input.ech_config).trim();
+  if (echConfigRaw.length > 0) {
+    try {
+      decodeEchConfigBase64(echConfigRaw);
+    } catch (err) {
+      throw new Error(
+        `Config validation failed: invalid "ech_config": ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  }
+
   return {
     server,
     client_secret: clientSecret,
@@ -363,6 +378,8 @@ export function validateConfig(input: AgentConfig): ResolvedAgentConfig {
     hide_sni: Boolean(input.hide_sni ?? true),
     sni,
     sni_fallback: Boolean(input.sni_fallback ?? false),
+    ech: Boolean(input.ech ?? true),
+    ech_config: echConfigRaw,
     agentVersion: input.agentVersion?.trim() || DEFAULT_AGENT_VERSION,
     reconnectDelayMs,
     reloadDelayMs,
@@ -410,6 +427,8 @@ export function cloneConfig(config: ResolvedAgentConfig): ResolvedAgentConfig {
     hide_sni: config.hide_sni,
     sni: config.sni,
     sni_fallback: config.sni_fallback,
+    ech: config.ech,
+    ech_config: config.ech_config,
     agentVersion: config.agentVersion,
     reconnectDelayMs: config.reconnectDelayMs,
     reloadDelayMs: config.reloadDelayMs,
@@ -439,6 +458,8 @@ function toSerializableLocalConfig(config: ResolvedAgentConfig): Record<string, 
   if (config.hide_sni !== true) out.hide_sni = config.hide_sni;
   if (config.sni !== '') out.sni = config.sni;
   if (config.sni_fallback !== false) out.sni_fallback = config.sni_fallback;
+  if (config.ech !== true) out.ech = config.ech;
+  if (config.ech_config !== '') out.ech_config = config.ech_config;
   return out;
 }
 
@@ -502,13 +523,15 @@ export function mergePartialConfig(
 ): ResolvedAgentConfig {
   const merged: Record<string, unknown> = {
     ...toUpstreamConfig(current),
-    // Preserve all 6 active stealth fields & SDK extensions across ApplyConfig / ServerTransferApply
+    // Preserve all active stealth fields & SDK extensions across ApplyConfig / ServerTransferApply
     doh: current.doh,
     doh_servers: [...current.doh_servers],
     doh_fallback_system_dns: current.doh_fallback_system_dns,
     hide_sni: current.hide_sni,
     sni: current.sni,
     sni_fallback: current.sni_fallback,
+    ech: current.ech,
+    ech_config: current.ech_config,
     agentVersion: current.agentVersion,
     reconnectDelayMs: current.reconnectDelayMs,
     reloadDelayMs: current.reloadDelayMs,

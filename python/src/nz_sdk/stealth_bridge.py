@@ -1,4 +1,4 @@
-"""In-process loopback TLS bridge for Hidden SNI, decoy SNI, DoH-IP dialing, and strict real-host X.509 verification."""
+"""In-process loopback TLS bridge for TLS 1.3 ECH, Hidden SNI, decoy SNI, and DoH-IP dialing."""
 
 from __future__ import annotations
 
@@ -10,6 +10,15 @@ from collections.abc import Callable, Sequence
 
 from ._x509 import CertificateHostnameMismatchError, verify_cert_hostname
 from .doh import build_verify_ssl_context, is_ip_literal
+from .hpke import pick_ech_config
+from .tls13_ech import (
+    ECHRejectedError,
+    TLS13CertificateError,
+    TLS13ECHConnection,
+    TLS13Error,
+    TLS13HostnameMismatchError,
+    open_tls13_ech_connection,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -27,19 +36,28 @@ def _set_tcp_nodelay(writer: asyncio.StreamWriter) -> None:
 
 
 def _is_sni_fallback_eligible_error(exc: BaseException) -> bool:
-    """Return True ONLY for handshake alert/EOF or post-handshake hostname mismatch.
+    """Return True ONLY for handshake alert/EOF or stdlib omitted-SNI hostname mismatch.
 
-    NEVER returns True for untrusted/expired/self-signed CA chain errors.
+    NEVER returns True for CA chain errors or TLS 1.3 ECH hostname mismatches.
     """
     if isinstance(exc, CertificateHostnameMismatchError):
         return True
-    if isinstance(exc, ssl.SSLCertVerificationError):
-        # Untrusted/expired/self-signed CA error — never downgrade SNI!
+    if isinstance(
+        exc,
+        (
+            ssl.SSLCertVerificationError,
+            TLS13CertificateError,
+            TLS13HostnameMismatchError,
+        ),
+    ):
+        # Untrusted/expired/self-signed CA error or ECH cert mismatch — never downgrade SNI!
         return False
     return isinstance(
         exc,
         (
             ssl.SSLError,
+            ECHRejectedError,
+            TLS13Error,
             EOFError,
             ConnectionResetError,
             ConnectionAbortedError,
@@ -56,16 +74,14 @@ def _close_writer_silent(writer: asyncio.StreamWriter) -> None:
 
 
 class LoopbackTLSBridge:
-    """Binds ``127.0.0.1:0`` and proxies h2c gRPC traffic over outbound TLS >= 1.2 (ALPN ``h2``).
+    """Binds ``127.0.0.1:0`` and proxies h2c gRPC traffic over TLS 1.3 ECH or stdlib TLS >= 1.2.
 
-    Guarantees:
-    - When ``hide_sni=True`` and ``sni=""``: passes ``server_hostname=""`` (NEVER ``None``!)
-      so CPython ``asyncio`` / OpenSSL omits TLS extension ``0x0000`` completely.
-    - When ``sni`` is non-empty: sends decoy SNI ``sni``.
-    - When ``insecure_tls=False``: verifies CA chain AND RFC 6125 SAN/CN against ``real_host``
-      BEFORE forwarding a single HTTP/2 byte.
-    - Opt-in ``sni_fallback=True`` retries with ``real_host`` SNI ONLY on handshake alert/EOF
-      or hostname mismatch (never on untrusted CA or explicit decoy ``sni``).
+    Follows the Smart Stealth Priority Chain from ``docs/ECH_SPEC.md §3.2``:
+    1. Explicit ``ech_config_bytes`` (or DoH-discovered ECH config when ``ech=True`` and ``sni=""``)
+       -> Self-contained RFC 8446 TLS 1.3 + RFC 9849 ECH client (with 1-shot ``retry_configs``).
+    2. Explicit decoy ``sni`` -> Stdlib TLS bridge with ``server_hostname=sni``.
+    3. ``hide_sni=True`` -> Stdlib TLS bridge with ``server_hostname=""`` (extension ``0x0000`` absent).
+    4. ``hide_sni=False`` -> Stdlib TLS bridge with ``server_hostname=real_host``.
     """
 
     def __init__(
@@ -77,10 +93,12 @@ class LoopbackTLSBridge:
         hide_sni: bool = True,
         sni: str = "",
         sni_fallback: bool = False,
+        ech_config_bytes: bytes | None = None,
         insecure_tls: bool = False,
         root_certificates: bytes | None = None,
         connect_timeout: float = BRIDGE_CONNECT_TIMEOUT,
         on_connect_failed: Callable[[], None] | None = None,
+        on_ech_retry_configs: Callable[[bytes], None] | None = None,
     ) -> None:
         self._real_host = real_host.strip("[]")
         self._remote_port = int(remote_port)
@@ -88,15 +106,18 @@ class LoopbackTLSBridge:
         self._hide_sni = bool(hide_sni)
         self._sni = sni.strip()
         self._sni_fallback = bool(sni_fallback)
+        self._ech_config_bytes = ech_config_bytes
         self._insecure_tls = bool(insecure_tls)
         self._root_certificates = root_certificates
         self._connect_timeout = connect_timeout
         self._on_connect_failed = on_connect_failed
+        self._on_ech_retry_configs = on_ech_retry_configs
 
         self._server: asyncio.Server | None = None
         self._port: int = 0
         self._active_tasks: set[asyncio.Task[None]] = set()
         self._active_writers: set[asyncio.StreamWriter] = set()
+        self._active_ech_conns: set[TLS13ECHConnection] = set()
         self._closed = False
 
     @property
@@ -150,7 +171,7 @@ class LoopbackTLSBridge:
         self._active_tasks.add(task)
         task.add_done_callback(self._active_tasks.discard)
 
-    async def _dial_once(
+    async def _dial_once_stdlib(
         self,
         ip: str,
         wire_sni: str,
@@ -183,7 +204,92 @@ class LoopbackTLSBridge:
 
         return remote_reader, remote_writer
 
-    async def _dial_outbound(self) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    async def _dial_ech_ip(
+        self,
+        ip: str,
+        ech_bytes: bytes,
+    ) -> TLS13ECHConnection:
+        try:
+            return await open_tls13_ech_connection(
+                ip,
+                self._remote_port,
+                real_host=self._real_host,
+                ech_config_list=ech_bytes,
+                alpn_protocols=("h2",),
+                insecure_tls=self._insecure_tls,
+                root_certificates=self._root_certificates,
+                timeout=self._connect_timeout,
+            )
+        except ECHRejectedError as exc:
+            retry_cfg = exc.retry_configs
+            if retry_cfg is not None:
+                try:
+                    valid_retry = pick_ech_config(retry_cfg) is not None
+                except ValueError:
+                    valid_retry = False
+                if valid_retry:
+                    logger.info(
+                        "ECH rejected for %s; retrying once with authenticated retry_configs",
+                        self._real_host,
+                    )
+                    self._ech_config_bytes = retry_cfg
+                    if self._on_ech_retry_configs is not None:
+                        try:
+                            self._on_ech_retry_configs(retry_cfg)
+                        except Exception:
+                            pass
+                    return await open_tls13_ech_connection(
+                        ip,
+                        self._remote_port,
+                        real_host=self._real_host,
+                        ech_config_list=retry_cfg,
+                        alpn_protocols=("h2",),
+                        insecure_tls=self._insecure_tls,
+                        root_certificates=self._root_certificates,
+                        timeout=self._connect_timeout,
+                    )
+            raise
+
+    async def _dial_outbound(
+        self,
+    ) -> TLS13ECHConnection | tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        # ECH path (Priority 1 explicit ech_config OR Priority 3 DoH HTTPS ECH)
+        if self._ech_config_bytes is not None:
+            last_ech_exc: Exception | None = None
+            for ip in self._resolved_ips:
+                try:
+                    return await self._dial_ech_ip(ip, self._ech_config_bytes)
+                except (TLS13CertificateError, TLS13HostnameMismatchError):
+                    # CA trust / expiry / signature / ECH hostname mismatch — NEVER downgrade SNI
+                    raise
+                except Exception as exc:
+                    last_ech_exc = exc
+                    if _is_sni_fallback_eligible_error(exc):
+                        if self._sni_fallback and not is_ip_literal(self._real_host):
+                            logger.warning(
+                                "TLS 1.3 ECH failed for %s; falling back to standard TLS with "
+                                "real SNI because sni_fallback=true (%s)",
+                                self._real_host,
+                                exc,
+                            )
+                            return await self._dial_once_stdlib(ip, self._real_host)
+                        logger.error(
+                            "TLS 1.3 ECH handshake failed for %s (fail-closed because "
+                            "sni_fallback=false). Options: use --no-ech to disable ECH, or "
+                            "--sni-fallback to allow falling back to cleartext SNI. Error: %s",
+                            self._real_host,
+                            exc,
+                        )
+                        raise
+            if self._on_connect_failed is not None:
+                try:
+                    self._on_connect_failed()
+                except Exception:
+                    pass
+            assert last_ech_exc is not None
+            raise last_ech_exc
+
+        # Stdlib TLS path (Priority 2 decoy SNI, Priority 4 hidden SNI, Priority 5 real SNI)
         wire_sni = self._effective_wire_sni()
         can_sni_fallback = (
             self._hide_sni
@@ -194,7 +300,7 @@ class LoopbackTLSBridge:
 
         for ip in self._resolved_ips:
             try:
-                return await self._dial_once(ip, wire_sni)
+                return await self._dial_once_stdlib(ip, wire_sni)
             except Exception as exc:
                 last_exc = exc
                 if can_sni_fallback and _is_sni_fallback_eligible_error(exc):
@@ -206,7 +312,7 @@ class LoopbackTLSBridge:
                             exc,
                         )
                         try:
-                            return await self._dial_once(ip, self._real_host)
+                            return await self._dial_once_stdlib(ip, self._real_host)
                         except Exception as fb_exc:
                             last_exc = fb_exc
                             continue
@@ -221,10 +327,8 @@ class LoopbackTLSBridge:
                         self._real_host,
                         exc,
                     )
-                    # Fail closed immediately on strict-SNI mismatch/alert when fallback is off
                     raise
                 if isinstance(exc, ssl.SSLCertVerificationError):
-                    # Untrusted/expired CA error — fail immediately
                     raise
 
         if self._on_connect_failed is not None:
@@ -235,7 +339,7 @@ class LoopbackTLSBridge:
         assert last_exc is not None
         raise last_exc
 
-    async def _pipe(
+    async def _pipe_streams(
         self,
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
@@ -255,6 +359,40 @@ class LoopbackTLSBridge:
         except (OSError, asyncio.CancelledError):
             return
 
+    async def _pipe_local_to_ech(
+        self,
+        local_reader: asyncio.StreamReader,
+        ech_conn: TLS13ECHConnection,
+    ) -> None:
+        try:
+            while True:
+                chunk = await local_reader.read(_PIPE_CHUNK_SIZE)
+                if not chunk:
+                    return
+                await ech_conn.write(chunk)
+        except (OSError, asyncio.CancelledError):
+            return
+
+    async def _pipe_ech_to_local(
+        self,
+        ech_conn: TLS13ECHConnection,
+        local_writer: asyncio.StreamWriter,
+    ) -> None:
+        try:
+            while True:
+                chunk = await ech_conn.read(_PIPE_CHUNK_SIZE)
+                if not chunk:
+                    if local_writer.can_write_eof():
+                        try:
+                            local_writer.write_eof()
+                        except OSError:
+                            pass
+                    return
+                local_writer.write(chunk)
+                await local_writer.drain()
+        except (OSError, asyncio.CancelledError):
+            return
+
     async def _handle_client(
         self,
         local_reader: asyncio.StreamReader,
@@ -262,6 +400,7 @@ class LoopbackTLSBridge:
     ) -> None:
         self._active_writers.add(local_writer)
         remote_writer: asyncio.StreamWriter | None = None
+        ech_conn: TLS13ECHConnection | None = None
         try:
             peer = local_writer.get_extra_info("peername")
             if not peer or peer[0] != "127.0.0.1":
@@ -269,7 +408,7 @@ class LoopbackTLSBridge:
             _set_tcp_nodelay(local_writer)
 
             try:
-                remote_reader, remote_writer = await self._dial_outbound()
+                outbound = await self._dial_outbound()
             except Exception as exc:
                 logger.debug(
                     "LoopbackTLSBridge outbound dial to %s:%d failed: %s",
@@ -279,22 +418,48 @@ class LoopbackTLSBridge:
                 )
                 return
 
-            self._active_writers.add(remote_writer)
-            t_up = asyncio.create_task(self._pipe(local_reader, remote_writer))
-            t_down = asyncio.create_task(self._pipe(remote_reader, local_writer))
-            try:
-                await asyncio.gather(t_up, t_down)
-            except asyncio.CancelledError:
-                t_up.cancel()
-                t_down.cancel()
-                await asyncio.gather(t_up, t_down, return_exceptions=True)
-                raise
+            if isinstance(outbound, TLS13ECHConnection):
+                ech_conn = outbound
+                self._active_ech_conns.add(ech_conn)
+                t_up = asyncio.create_task(self._pipe_local_to_ech(local_reader, ech_conn))
+                t_down = asyncio.create_task(self._pipe_ech_to_local(ech_conn, local_writer))
+                try:
+                    _done, pending = await asyncio.wait(
+                        {t_up, t_down},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for p in pending:
+                        p.cancel()
+                    await asyncio.gather(*pending, return_exceptions=True)
+                except asyncio.CancelledError:
+                    t_up.cancel()
+                    t_down.cancel()
+                    await asyncio.gather(t_up, t_down, return_exceptions=True)
+                    raise
+            else:
+                remote_reader, remote_writer = outbound
+                self._active_writers.add(remote_writer)
+                t_up = asyncio.create_task(self._pipe_streams(local_reader, remote_writer))
+                t_down = asyncio.create_task(self._pipe_streams(remote_reader, local_writer))
+                try:
+                    await asyncio.gather(t_up, t_down)
+                except asyncio.CancelledError:
+                    t_up.cancel()
+                    t_down.cancel()
+                    await asyncio.gather(t_up, t_down, return_exceptions=True)
+                    raise
         finally:
             self._active_writers.discard(local_writer)
             _close_writer_silent(local_writer)
             if remote_writer is not None:
                 self._active_writers.discard(remote_writer)
                 _close_writer_silent(remote_writer)
+            if ech_conn is not None:
+                self._active_ech_conns.discard(ech_conn)
+                try:
+                    await ech_conn.close()
+                except Exception:
+                    pass
 
     async def close(self) -> None:
         """Close the loopback listener and tear down all active sockets/tasks cleanly."""
@@ -310,6 +475,13 @@ class LoopbackTLSBridge:
         for writer in list(self._active_writers):
             _close_writer_silent(writer)
         self._active_writers.clear()
+
+        for ech_conn in list(self._active_ech_conns):
+            try:
+                await ech_conn.close()
+            except Exception:
+                pass
+        self._active_ech_conns.clear()
 
         tasks = list(self._active_tasks)
         for task in tasks:

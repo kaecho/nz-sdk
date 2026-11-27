@@ -89,6 +89,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Allow/forbid fallback to system DNS if all DoH resolvers fail (default: enabled)",
     )
     parser.add_argument(
+        "--ech",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable automatic TLS 1.3 ECH via DoH HTTPS (TYPE 65) records (default: enabled)",
+    )
+    parser.add_argument(
+        "--ech-config",
+        type=str,
+        default=None,
+        help="Explicit base64-encoded RFC 9849 ECHConfigList override",
+    )
+    parser.add_argument(
         "--hide-sni",
         action=argparse.BooleanOptionalAction,
         default=None,
@@ -229,6 +241,8 @@ def resolve_cli_config(args: argparse.Namespace) -> AgentConfig:
         "doh",
         "doh_servers",
         "doh_fallback_system_dns",
+        "ech",
+        "ech_config",
         "hide_sni",
         "sni",
         "sni_fallback",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Sequence
 from typing import Any
@@ -16,6 +17,7 @@ from .doh import (
     load_effective_root_certificates,
     should_bypass_doh,
 )
+from .hpke import decode_ech_config_base64
 from .stealth_bridge import LoopbackTLSBridge
 from .tasks.probes import _split_host_port
 from .types import (
@@ -140,12 +142,14 @@ async def create_grpc_channel(
     doh: bool = True,
     doh_servers: Sequence[str] = DEFAULT_DOH_SERVERS,
     doh_fallback_system_dns: bool = True,
+    ech: bool = True,
+    ech_config: str = "",
     hide_sni: bool = True,
     sni: str = "",
     sni_fallback: bool = False,
     doh_resolver: DoHResolver | None = None,
 ) -> tuple[grpc.aio.Channel, LoopbackTLSBridge | None]:
-    """Create a ``grpc.aio.Channel`` and optional ``LoopbackTLSBridge`` per ``STEALTH_SPEC.md §2.3``."""
+    """Create a ``grpc.aio.Channel`` and optional ``LoopbackTLSBridge`` per ``ECH_SPEC.md §3.2``."""
     options: list[tuple[str, Any]] = [
         ("grpc.max_receive_message_length", _MAX_MESSAGE_BYTES),
         ("grpc.max_send_message_length", _MAX_MESSAGE_BYTES),
@@ -168,10 +172,42 @@ async def create_grpc_channel(
             return grpc.aio.insecure_channel(target, options=options), None
         return grpc.aio.insecure_channel(server, options=options), None
 
-    # TLS path (STEALTH_SPEC.md §2.3 decision matrix)
+    # Smart Stealth Priority Chain (docs/ECH_SPEC.md §3.2):
+    # 1. Explicit ech_config -> TLS 1.3 ECH
+    # 2. Explicit decoy sni -> Stdlib TLS bridge with decoy SNI
+    # 3. Default ech=True + DoH HTTPS (TYPE 65) ECHConfigList -> TLS 1.3 ECH
+    # 4. hide_sni=True -> Stdlib TLS bridge with omitted SNI
+    # 5. hide_sni=False -> Stdlib TLS (direct or bridge)
+    cleaned_ech_cfg = ech_config.strip()
+    cleaned_sni = sni.strip()
+    ech_bytes: bytes | None = None
+    resolved_ips: list[str]
+
+    if cleaned_ech_cfg:
+        ech_bytes = decode_ech_config_base64(cleaned_ech_cfg)
+        if doh and not should_bypass_doh(host):
+            resolved_ips = await resolver.resolve(host)
+        else:
+            resolved_ips = [host]
+    elif cleaned_sni:
+        if doh and not should_bypass_doh(host):
+            resolved_ips = await resolver.resolve(host)
+        else:
+            resolved_ips = [host]
+    elif ech and doh and not should_bypass_doh(host):
+        resolved_ips, ech_bytes = await asyncio.gather(
+            resolver.resolve(host),
+            resolver.resolve_ech_config(host),
+        )
+    elif doh and not should_bypass_doh(host):
+        resolved_ips = await resolver.resolve(host)
+    else:
+        resolved_ips = [host]
+
     use_bridge = (
-        bool(hide_sni)
-        or bool(sni.strip())
+        ech_bytes is not None
+        or bool(hide_sni)
+        or bool(cleaned_sni)
         or bool(doh)
         or bool(insecure_tls)
         or is_ip_literal(host)
@@ -188,21 +224,18 @@ async def create_grpc_channel(
             server,
         )
 
-    if doh and not should_bypass_doh(host):
-        resolved_ips = await resolver.resolve(host)
-    else:
-        resolved_ips = [host]
-
     bridge = LoopbackTLSBridge(
         real_host=host,
         remote_port=port,
         resolved_ips=resolved_ips,
         hide_sni=hide_sni,
-        sni=sni,
+        sni=cleaned_sni,
         sni_fallback=sni_fallback,
+        ech_config_bytes=ech_bytes,
         insecure_tls=insecure_tls,
         root_certificates=root_certificates,
         on_connect_failed=lambda: resolver.invalidate(host),
+        on_ech_retry_configs=lambda rc: resolver.update_ech_config_cache(host, rc),
     )
     await bridge.start()
     options.append(("grpc.default_authority", real_authority))
@@ -247,6 +280,8 @@ class NezhaClient:
         doh: bool = True,
         doh_servers: Sequence[str] = DEFAULT_DOH_SERVERS,
         doh_fallback_system_dns: bool = True,
+        ech: bool = True,
+        ech_config: str = "",
         hide_sni: bool = True,
         sni: str = "",
         sni_fallback: bool = False,
@@ -260,6 +295,8 @@ class NezhaClient:
             doh=doh,
             doh_servers=doh_servers,
             doh_fallback_system_dns=doh_fallback_system_dns,
+            ech=ech,
+            ech_config=ech_config,
             hide_sni=hide_sni,
             sni=sni,
             sni_fallback=sni_fallback,

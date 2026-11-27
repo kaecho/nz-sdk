@@ -374,6 +374,8 @@ class NezhaAgent:
             doh=cfg.doh,
             doh_servers=cfg.doh_servers,
             doh_fallback_system_dns=cfg.doh_fallback_system_dns,
+            ech=cfg.ech,
+            ech_config=cfg.ech_config,
             hide_sni=cfg.hide_sni,
             sni=cfg.sni,
             sni_fallback=cfg.sni_fallback,

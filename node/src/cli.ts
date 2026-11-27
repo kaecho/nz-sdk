@@ -3,7 +3,7 @@ import { NezhaAgent } from './agent.js';
 import { DEFAULT_AGENT_VERSION, loadConfig } from './config.js';
 import type { AgentConfig } from './types.js';
 
-const SDK_VERSION = '0.2.0';
+const SDK_VERSION = '0.3.0';
 
 function printHelp(): void {
   console.log(`nz-agent (nz-sdk v${SDK_VERSION}, protocol ${DEFAULT_AGENT_VERSION})
@@ -28,6 +28,8 @@ Options:
       --sni <host>             Custom/decoy TLS SNI hostname (NZ_SNI)
       --sni-fallback / --no-sni-fallback
                                Retry with real SNI on handshake alert/hostname mismatch (NZ_SNI_FALLBACK, default: off)
+      --ech / --no-ech         Enable/disable TLS 1.3 ECH via DoH HTTPS TYPE 65 records (NZ_ECH, default: on)
+      --ech-config <base64>    Explicit base64-encoded RFC 9849 ECHConfigList override (NZ_ECH_CONFIG)
       --debug                  Enable verbose debug logging (NZ_DEBUG)
       --report-delay <1-4>     Telemetry interval in seconds (NZ_REPORT_DELAY)
       --ip-report-period <sec> GeoIP report interval in seconds (NZ_IP_REPORT_PERIOD)
@@ -132,6 +134,15 @@ function parseArgs(argv: string[]): ParsedCliArgs {
         break;
       case '--no-sni-fallback':
         overrides.sni_fallback = false;
+        break;
+      case '--ech':
+        overrides.ech = true;
+        break;
+      case '--no-ech':
+        overrides.ech = false;
+        break;
+      case '--ech-config':
+        overrides.ech_config = takeValue(arg, i++, true);
         break;
       case '--debug':
         overrides.debug = true;

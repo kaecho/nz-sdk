@@ -151,27 +151,38 @@ See [`docs/SPEC.md`](./docs/SPEC.md#3-configuration-schema--persistence) for all
 
 ---
 
-## Stealth Transport (Default-On DoH & Hidden SNI)
+## Stealth Transport (Default-On TLS 1.3 ECH, DoH & Hidden SNI)
 
-To minimize cleartext domain leakage to passive network observers, both Python and Node.js SDKs enable **RFC 8484 DNS over HTTPS (DoH)** and **Hidden SNI** **by default** (`doh: true`, `hide_sni: true`):
+To minimize cleartext domain leakage to passive network observers, both Python and Node.js SDKs enable **RFC 8484 DNS over HTTPS (DoH)**, **TLS 1.3 Encrypted Client Hello (ECH, RFC 9849)**, and **Hidden SNI** **by default** (`doh: true`, `ech: true`, `hide_sni: true`):
 
-- **Zero plaintext DNS**: Resolves `server` domains over IP-based RFC 8484 DoH (`POST /dns-query`, `application/dns-message`) using parallel racing across global + APAC IP resolvers (`1.1.1.1`, `8.8.8.8`, `223.5.5.5`, `1.12.12.12`), bypassing IP literals and `localhost` automatically.
-- **Hidden TLS SNI**: Omits the TLS `server_name` (`0x0000`) ClientHello extension completely (or sends an explicit decoy `sni`) via an in-process loopback TLS bridge while preserving the real HTTP/2 `:authority` header **and** full X.509 CA chain + RFC 6125 hostname/SAN verification against the real server hostname whenever `insecure_tls: false`.
+- **Native TLS 1.3 ECH (RFC 9849) + HPKE (RFC 9180)**: Automatically queries DoH `HTTPS` (TYPE 65) records for `ECHConfigList` (`0xfe0d`) and completes a real TLS 1.3 ECH handshake inside an in-process loopback bridge. Cloudflare-proxied Nezha dashboards work **out of the box** with `sni=encrypted` (outer SNI = `cloudflare-ech.com`, inner real SNI encrypted, full `retry_configs` recovery, and strict X.509 CA + real-host SAN/CN verification).
+- **Zero plaintext DNS**: Resolves `server` domains (`A`/`AAAA`/`HTTPS`) over IP-based RFC 8484 DoH (`POST /dns-query`, `application/dns-message`) racing global + APAC IP resolvers (`1.1.1.1`, `8.8.8.8`, `223.5.5.5`, `1.12.12.12`), bypassing IP literals and `localhost` automatically.
+- **Smart Stealth Priority Chain** (when `tls: true`):
+  1. Explicit `ech_config` (base64 `ECHConfigList`) → **TLS 1.3 ECH**
+  2. Explicit decoy `sni` → TLS with decoy SNI + real-host cert verification
+  3. `ech: true` + DoH `HTTPS` (TYPE 65) ECH record → **TLS 1.3 ECH** (Cloudflare / ECH-enabled origins)
+  4. `hide_sni: true` (default when domain publishes no ECH record) → **Omitted TLS SNI** (`0x0000` absent) for direct VPS origins
+  5. `hide_sni: false` (or explicit `sni_fallback: true` on strict-SNI errors) → Standard real SNI
+- **Zero-bloat & Colab-safe dependencies**:
+  - **Node.js**: **Zero extra npm dependencies** (pure built-in `node:crypto` + `node:tls`).
+  - **Python**: Uses Colab-compatible bounds (`cryptography>=41.0.0`, `protobuf>=4.25.0`, `grpcio>=1.60.0`) so `pip install nz-sdk` causes **zero** dependency upgrades or kernel restarts in Google Colab.
 - **Upstream isolation**: Stealth options never leak into `ReportConfig` (`TaskTypeReportConfig`) and are preserved across remote `ApplyConfig` / `ServerTransferApply` reloads.
 
 | Config Key | Env Var (`NZ_*`) | CLI Flag | Default | Description |
 |---|---|---|---|---|
-| `doh` | `NZ_DOH` | `--doh` / `--no-doh` | `true` | Resolve `server` hostname via RFC 8484 DoH |
+| `ech` | `NZ_ECH` | `--ech` / `--no-ech` | `true` | Auto-discover ECH via DoH `HTTPS` (TYPE 65) and connect using TLS 1.3 ECH |
+| `ech_config` | `NZ_ECH_CONFIG` | `--ech-config <base64>` | `""` | Explicit base64 RFC 9849 `ECHConfigList` override |
+| `doh` | `NZ_DOH` | `--doh` / `--no-doh` | `true` | Resolve `server` hostname (`A`/`AAAA`/`HTTPS`) via RFC 8484 DoH |
 | `doh_servers` | `NZ_DOH_SERVERS` | `--doh-server <url>` (repeatable) | `1.1.1.1`, `8.8.8.8`, `223.5.5.5`, `1.12.12.12` | `https://` RFC 8484 DoH endpoints |
 | `doh_fallback_system_dns` | `NZ_DOH_FALLBACK_SYSTEM_DNS` | `--doh-fallback` / `--no-doh-fallback` | `true` | Fall back to system DNS if all DoH resolvers fail (`false` = strict no-leak) |
-| `hide_sni` | `NZ_HIDE_SNI` | `--hide-sni` / `--no-hide-sni` | `true` | Omit TLS ClientHello SNI extension when `sni` is empty |
+| `hide_sni` | `NZ_HIDE_SNI` | `--hide-sni` / `--no-hide-sni` | `true` | Omit TLS ClientHello SNI extension when no ECH record / decoy `sni` is active |
 | `sni` | `NZ_SNI` | `--sni <host>` | `""` | Explicit decoy/fronting TLS SNI (cert still verified against real `server` host) |
-| `sni_fallback` | `NZ_SNI_FALLBACK` | `--sni-fallback` / `--no-sni-fallback` | `false` | Retry with real SNI on TLS alert or cert hostname mismatch |
+| `sni_fallback` | `NZ_SNI_FALLBACK` | `--sni-fallback` / `--no-sni-fallback` | `false` | Retry with real SNI on ECH/SNI-less TLS rejection (fail-closed by default) |
 
 > [!TIP]
-> **Cloudflare / SNI-gated multi-vhost proxies**: `sni_fallback` defaults to `false` (fail-closed) to prevent on-path SNI downgrade attacks. If your panel sits behind Cloudflare or a multi-vhost Nginx/Caddy proxy that rejects SNI-less handshakes, either set a custom fronting decoy (`sni: "cdn.example.com"` / `--sni`), explicitly enable fallback (`sni_fallback: true` / `--sni-fallback`), or disable hidden SNI (`hide_sni: false` / `--no-hide-sni`).
+> **SNI-gated proxies without ECH**: Cloudflare-proxied panels automatically use TLS 1.3 ECH (`sni=encrypted`) out of the box. For non-ECH multi-vhost proxies (e.g., Nginx/Caddy without a default cert) that reject SNI-less handshakes, `sni_fallback` defaults to `false` to prevent SNI downgrade attacks — set a fronting decoy (`--sni`), opt into `--sni-fallback`, or disable with `--no-hide-sni`.
 
-See [`docs/STEALTH_SPEC.md`](./docs/STEALTH_SPEC.md) for the full transport architecture, RFC 8484 wire details, and security model.
+See [`docs/ECH_SPEC.md`](./docs/ECH_SPEC.md) (TLS 1.3 ECH & HPKE specification) and [`docs/STEALTH_SPEC.md`](./docs/STEALTH_SPEC.md) (DoH & Hidden SNI transport architecture) for complete wire details.
 
 ---
 
@@ -200,7 +211,7 @@ Aligned against upstream `nezhahq/agent` commit `9393642` (post-`v2.4.0`) and `n
 | MCP RPCs: `Exec` (15), `FsList` (16), `FsRead` (17), `FsWrite` (18), `FsDelete` (19) | Yes | Yes | Yes | Atomic writes, root/ADS guards, sanitized errors |
 | MCP `FsTransfer` (20) over `IOStream` | Yes | Yes | Yes | 100 MiB cap, `NZTU`/`NZTD`/`NZTC`/`NZTO`/`NZTE` |
 | Custom collectors & lifecycle hooks | No | Yes | Yes | Core programmatic SDK extensibility |
-| Default-on RFC 8484 DoH + Hidden SNI | No | Yes | Yes | Omitted/decoy SNI with full real-host X.509 verification |
+| Default-on TLS 1.3 ECH (RFC 9849) + DoH + Hidden SNI | No | Yes | Yes | Auto DoH TYPE 65 ECH (`sni=encrypted` on Cloudflare), omitted/decoy SNI fallback, full real-host X.509 verification |
 
 ---
 
@@ -222,7 +233,8 @@ nz-sdk/
 │   └── interop/              # Real Go gRPC wire-compatibility server & E2E verification suite
 ├── docs/
 │   ├── SPEC.md               # Complete protocol, binary framing, and SDK specification
-│   └── STEALTH_SPEC.md       # Default-on RFC 8484 DoH & Hidden SNI transport specification
+│   ├── STEALTH_SPEC.md       # Default-on RFC 8484 DoH & Hidden SNI transport specification
+│   └── ECH_SPEC.md           # Native TLS 1.3 ECH (RFC 9849) + HPKE (RFC 9180) specification
 └── .github/
     └── workflows/            # CI, PyPI publishing, and npm publishing workflows
 ```

@@ -16,13 +16,13 @@ When connecting a Nezha agent to a dashboard over TLS (`tls: true`), two metadat
 - **Full X.509 cryptographic authentication** (CA chain validation + RFC 6125 hostname/SAN matching against the **real** server hostname) whenever `insecure_tls: false`. There is **no** silent downgrade to unverified TLS.
 - **100% upstream Nezha protocol wire compatibility** (`proto/nezha.proto`, `ReportConfig`, `ApplyConfig`, `ServerTransferApply`).
 
-### Honest Runtime Note on TLS ECH (Encrypted Client Hello)
+### TLS ECH (Encrypted Client Hello, RFC 9849)
 
 Empirical runtime inspection confirmed:
 - **Python 3.10–3.14** (`ssl` linked against OpenSSL 3.5.x): `ssl` / `ssl.SSLContext` expose **no** ECH APIs.
 - **Node.js 18–26** (`node:tls` linked against OpenSSL 3.x–4.1): `node:tls` / `SecureContext` expose **no** ECH APIs.
 
-Consequently, `nz-sdk` does **not** claim or fake native ECH support. Instead, it implements rock-solid **RFC 8484 DoH** + **omitted TLS SNI** + **optional custom decoy/fronting SNI**, while providing a clean `HTTPS` (TYPE 65) DNS record parser hook in the DoH resolver so future native ECH support can plug in cleanly once Python/Node expose OpenSSL ECH APIs.
+Because neither stdlib exposes ECH, `nz-sdk` implements a self-contained **TLS 1.3 (RFC 8446) + HPKE (RFC 9180) + ECH (RFC 9849)** client directly inside `LoopbackTLSBridge` (enabled by default via `ech: true`, discovering `ECHConfigList` from DoH `HTTPS` TYPE 65 records). See **[`docs/ECH_SPEC.md`](ECH_SPEC.md)** for the full ECH protocol, cryptography, priority chain (`ECH -> omitted SNI`), and Go 1.27 interop contract. When a target domain publishes no ECH config (e.g., direct VPS), the bridge automatically falls through to the omitted-SNI (`hide_sni: true`) path specified below.
 
 ---
 

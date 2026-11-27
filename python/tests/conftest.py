@@ -11,7 +11,7 @@ import grpc
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
-from cryptography.x509.oid import NameOID
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 from nz_sdk._proto import nezha_pb2, nezha_pb2_grpc
 
@@ -143,6 +143,10 @@ def generate_ca_and_leaf_cert(
                 decipher_only=False,
             ),
             critical=True,
+        )
+        .add_extension(
+            x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]),
+            critical=False,
         )
         .add_extension(leaf_ski, critical=False)
         .add_extension(

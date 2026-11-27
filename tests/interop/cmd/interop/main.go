@@ -24,6 +24,11 @@ const (
 	stealthRealHost  = "real.panel.test"
 	stealthDecoyHost = "decoy.front.test"
 	stealthWrongHost = "wrong.panel.test"
+	echRealHost      = "ech.panel.test"
+	echExplicitHost  = "ech-explicit.panel.test"
+	echRetryHost     = "ech-retry.panel.test"
+	echPublicHost    = "public.ech.test"
+	echWrongHost     = "wrong.ech.test"
 )
 
 func main() {
@@ -34,6 +39,7 @@ func main() {
 		timeout     = flag.Duration("timeout", 90*time.Second, "Overall interop suite timeout")
 		skipTLS     = flag.Bool("skip-tls-check", false, "Skip the secondary TLS + insecure_tls handshake check")
 		skipStealth = flag.Bool("skip-stealth", false, "Skip the stealth DoH & Hidden SNI wire checks")
+		skipECH     = flag.Bool("skip-ech", false, "Skip the Go 1.27 native TLS 1.3 ECH wire checks")
 		verbose     = flag.Bool("verbose", false, "Stream agent stdout/stderr live")
 	)
 	flag.Parse()
@@ -86,6 +92,13 @@ func main() {
 	// Phase 3: Stealth Transport (RFC 8484 DoH + Hidden SNI + Decoy SNI + X.509 + SNI Fallback) (7 checks)
 	if !*skipStealth {
 		if err := runStealthSuite(cmdArgs, workDir, certBundle, *verbose); err != nil {
+			fatal(err)
+		}
+	}
+
+	// Phase 4: Native Go 1.27 TLS 1.3 ECH (RFC 9849 + DoH TYPE 65 + retry_configs + X.509) (5 checks)
+	if !*skipECH {
+		if err := runECHSuite(cmdArgs, workDir, certBundle, *verbose); err != nil {
 			fatal(err)
 		}
 	}
@@ -580,6 +593,412 @@ disable_auto_update: true
 	fmt.Printf("Summary: %d/%d stealth checks passed\n", passed, total)
 	if len(failures) > 0 {
 		return fmt.Errorf("%d/%d stealth checks failed:\n  - %s", len(failures), total, strings.Join(failures, "\n  - "))
+	}
+	return nil
+}
+
+func runECHSuite(cmdArgs []string, workDir string, trustedCA *server.CertBundle, verbose bool) error {
+	primaryKey, err := server.GenerateECHKey(42, echPublicHost, 64)
+	if err != nil {
+		return fmt.Errorf("generate primary ECH key: %w", err)
+	}
+	staleKey, err := server.GenerateECHKey(1, echPublicHost, 0)
+	if err != nil {
+		return fmt.Errorf("generate stale ECH key: %w", err)
+	}
+	freshKey, err := server.GenerateECHKey(2, echPublicHost, 64)
+	if err != nil {
+		return fmt.Errorf("generate fresh ECH key: %w", err)
+	}
+
+	// Outer public_name cert + inner real/explicit/retry/wrong certs (trusted CA) + untrusted inner cert
+	publicCert, _, _, err := trustedCA.SignLeaf(200, []string{echPublicHost}, nil)
+	if err != nil {
+		return fmt.Errorf("sign %s leaf: %w", echPublicHost, err)
+	}
+	realCert, _, _, err := trustedCA.SignLeaf(201, []string{echRealHost}, nil)
+	if err != nil {
+		return fmt.Errorf("sign %s leaf: %w", echRealHost, err)
+	}
+	explicitCert, _, _, err := trustedCA.SignLeaf(202, []string{echExplicitHost}, nil)
+	if err != nil {
+		return fmt.Errorf("sign %s leaf: %w", echExplicitHost, err)
+	}
+	retryCert, _, _, err := trustedCA.SignLeaf(203, []string{echRetryHost}, nil)
+	if err != nil {
+		return fmt.Errorf("sign %s leaf: %w", echRetryHost, err)
+	}
+	wrongCert, _, _, err := trustedCA.SignLeaf(204, []string{echWrongHost}, nil)
+	if err != nil {
+		return fmt.Errorf("sign %s leaf: %w", echWrongHost, err)
+	}
+	untrustedInnerCA, err := server.GenerateNamedCertBundle(workDir, "Untrusted ECH Rogue CA", "untrusted-ech-ca.pem", []string{echRealHost}, nil)
+	if err != nil {
+		return fmt.Errorf("generate untrusted ECH CA: %w", err)
+	}
+
+	// Local RFC 8484 DoH server:
+	//   - ech.panel.test          -> A 127.0.0.1 + HTTPS (TYPE 65, SvcParamKey 5 = primaryKey)
+	//   - ech-explicit.panel.test -> A 127.0.0.1 ONLY (no HTTPS ECH record)
+	//   - ech-retry.panel.test    -> A 127.0.0.1 ONLY (no HTTPS ECH record; retry MUST come from server retry_configs)
+	dohSrv := server.StartMockDoHServer(trustedCA, map[string][]net.IP{
+		echRealHost:     {net.ParseIP("127.0.0.1")},
+		echExplicitHost: {net.ParseIP("127.0.0.1")},
+		echRetryHost:    {net.ParseIP("127.0.0.1")},
+	})
+	defer dohSrv.Close()
+	dohSrv.SetECHConfigList(echRealHost, primaryKey.ConfigList)
+
+	envWithCA := withTestCAEnv(trustedCA.CAPath)
+
+	writeECHConfig := func(fileName, host string, port int) (string, error) {
+		p := filepath.Join(workDir, fileName)
+		cfg := fmt.Sprintf(`server: "%s:%d"
+client_secret: "%s"
+uuid: "%s"
+tls: true
+insecure_tls: false
+report_delay: 1
+ip_report_period: 30
+disable_auto_update: true
+`, host, port, testSecret, testUUID)
+		return p, os.WriteFile(p, []byte(cfg), 0o600)
+	}
+
+	startECHServer := func(keys []tls.EncryptedClientHelloKey, innerCerts map[string]*tls.Certificate, outerCert *tls.Certificate) (*server.InteropServer, *server.ClientHelloSniffListener, error) {
+		sniffer, err := server.NewClientHelloSniffListener("")
+		if err != nil {
+			return nil, nil, err
+		}
+		tlsCfg := server.BuildECHTLSConfig(keys, innerCerts, outerCert)
+		srv, err := server.NewInteropServer(server.ServerConfig{
+			ExpectedSecret:    testSecret,
+			ExpectedUUID:      testUUID,
+			DashboardBootTime: 1700000999,
+			GeoIPCountryCode:  "US",
+			TLSConfig:         tlsCfg,
+			Listener:          sniffer,
+		})
+		if err != nil {
+			_ = sniffer.Close()
+			return nil, nil, err
+		}
+		return srv, sniffer, nil
+	}
+
+	passed := 0
+	total := 5
+	var failures []string
+
+	runCase := func(name string, fn func() (string, error)) {
+		detail, err := fn()
+		if err != nil {
+			fmt.Printf("[FAIL] %-36s %v\n", name, err)
+			failures = append(failures, fmt.Sprintf("%s: %v", name, err))
+		} else {
+			passed++
+			fmt.Printf("[PASS] %-36s %s\n", name, detail)
+		}
+	}
+
+	// ECH 1: Default-on ECH via DoH HTTPS (TYPE 65) record
+	runCase("ECH.DefaultViaDoH", func() (string, error) {
+		dohSrv.ResetQueries()
+		srv, sniffer, err := startECHServer(
+			[]tls.EncryptedClientHelloKey{primaryKey.TLSKey},
+			map[string]*tls.Certificate{echRealHost: &realCert},
+			&publicCert,
+		)
+		if err != nil {
+			return "", err
+		}
+		defer srv.Stop()
+
+		cfgPath, err := writeECHConfig("ech-default.yml", echRealHost, srv.Port())
+		if err != nil {
+			return "", err
+		}
+		extra := []string{"--doh-server", dohSrv.URL(), "--no-doh-fallback"}
+		proc, outBuf, err := startAgent(cmdArgs, cfgPath, extra, envWithCA, verbose)
+		if err != nil {
+			return "", err
+		}
+		defer stopAgent(proc)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		if _, err := srv.WaitHost(ctx); err != nil {
+			dumpIfNotVerbose(verbose, "ECH.DefaultViaDoH", outBuf)
+			return "", err
+		}
+		if _, err := srv.WaitStates(ctx, 1); err != nil {
+			dumpIfNotVerbose(verbose, "ECH.DefaultViaDoH", outBuf)
+			return "", err
+		}
+
+		queries, postHits := dohSrv.Queries()
+		sawHTTPS := false
+		for _, q := range queries {
+			if q.Name == echRealHost && q.QType == 65 {
+				sawHTTPS = true
+				break
+			}
+		}
+		if !sawHTTPS {
+			return "", fmt.Errorf("mock DoH did not receive HTTPS (TYPE 65) query for %q: %+v", echRealHost, queries)
+		}
+
+		obs := sniffer.Observations()
+		if len(obs) == 0 {
+			return "", errors.New("no TLS ClientHello observed by sniffer")
+		}
+		for i, o := range obs {
+			if !o.HasSNI || o.SNI != echPublicHost {
+				return "", fmt.Errorf("ClientHello[%d] outer SNI = (has=%v, %q), want %q (must NEVER leak %q)", i, o.HasSNI, o.SNI, echPublicHost, echRealHost)
+			}
+			if !o.HasECH || !o.HasECHConfigID || o.ECHConfigID != primaryKey.ConfigID {
+				return "", fmt.Errorf("ClientHello[%d] missing outer ECH ext 0xfe0d (hasECH=%v, hasID=%v, id=%d, want %d)", i, o.HasECH, o.HasECHConfigID, o.ECHConfigID, primaryKey.ConfigID)
+			}
+		}
+
+		states := srv.TLSStates("ReportSystemInfo2")
+		if len(states) == 0 {
+			return "", errors.New("server recorded no TLS ConnectionState for ReportSystemInfo2")
+		}
+		st := states[0]
+		if !st.ECHAccepted {
+			return "", fmt.Errorf("Go TLS server reported ECHAccepted=false (ServerName=%q, Version=0x%x)", st.ServerName, st.Version)
+		}
+		if st.ServerName != echRealHost {
+			return "", fmt.Errorf("Go TLS server inner ServerName = %q, want %q", st.ServerName, echRealHost)
+		}
+		if st.NegotiatedProtocol != "h2" {
+			return "", fmt.Errorf("Go TLS server NegotiatedProtocol = %q, want \"h2\"", st.NegotiatedProtocol)
+		}
+		if st.Version != tls.VersionTLS13 {
+			return "", fmt.Errorf("Go TLS server Version = 0x%x, want TLS 1.3 (0x%x)", st.Version, tls.VersionTLS13)
+		}
+
+		wantAuth := fmt.Sprintf("%s:%d", echRealHost, srv.Port())
+		auths := srv.Authorities("ReportSystemInfo2")
+		if len(auths) == 0 || auths[0] != wantAuth {
+			return "", fmt.Errorf("ReportSystemInfo2 :authority = %v, want %q", auths, wantAuth)
+		}
+		if _, violations, _ := srv.AuthReport(); len(violations) > 0 {
+			return "", fmt.Errorf("auth violations: %v", violations)
+		}
+		return fmt.Sprintf("doh_posts=%d outer_sni=%q ext=0xfe0d(id=%d) ECHAccepted=true inner=%q alpn=%s :authority=%s state=ok",
+			postHits, echPublicHost, primaryKey.ConfigID, st.ServerName, st.NegotiatedProtocol, wantAuth), nil
+	})
+
+	// ECH 2: Explicit --ech-config <base64> when DoH has A record ONLY (no HTTPS RR)
+	runCase("ECH.ExplicitConfig", func() (string, error) {
+		srv, sniffer, err := startECHServer(
+			[]tls.EncryptedClientHelloKey{primaryKey.TLSKey},
+			map[string]*tls.Certificate{echExplicitHost: &explicitCert},
+			&publicCert,
+		)
+		if err != nil {
+			return "", err
+		}
+		defer srv.Stop()
+
+		cfgPath, err := writeECHConfig("ech-explicit.yml", echExplicitHost, srv.Port())
+		if err != nil {
+			return "", err
+		}
+		extra := []string{"--doh-server", dohSrv.URL(), "--no-doh-fallback", "--ech-config", primaryKey.ConfigListBase64}
+		proc, outBuf, err := startAgent(cmdArgs, cfgPath, extra, envWithCA, verbose)
+		if err != nil {
+			return "", err
+		}
+		defer stopAgent(proc)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		if _, err := srv.WaitHost(ctx); err != nil {
+			dumpIfNotVerbose(verbose, "ECH.ExplicitConfig", outBuf)
+			return "", err
+		}
+
+		obs := sniffer.Observations()
+		if len(obs) == 0 {
+			return "", errors.New("no TLS ClientHello observed by sniffer")
+		}
+		for i, o := range obs {
+			if !o.HasSNI || o.SNI != echPublicHost || !o.HasECH || !o.HasECHConfigID || o.ECHConfigID != primaryKey.ConfigID {
+				return "", fmt.Errorf("ClientHello[%d] = %+v, want outer SNI=%q + ECH id=%d", i, o, echPublicHost, primaryKey.ConfigID)
+			}
+		}
+
+		states := srv.TLSStates("ReportSystemInfo2")
+		if len(states) == 0 || !states[0].ECHAccepted || states[0].ServerName != echExplicitHost || states[0].NegotiatedProtocol != "h2" {
+			return "", fmt.Errorf("server TLSStates = %+v, want ECHAccepted=true ServerName=%q NegotiatedProtocol=h2", states, echExplicitHost)
+		}
+		wantAuth := fmt.Sprintf("%s:%d", echExplicitHost, srv.Port())
+		auths := srv.Authorities("ReportSystemInfo2")
+		if len(auths) == 0 || auths[0] != wantAuth {
+			return "", fmt.Errorf("ReportSystemInfo2 :authority = %v, want %q", auths, wantAuth)
+		}
+		if _, violations, _ := srv.AuthReport(); len(violations) > 0 {
+			return "", fmt.Errorf("auth violations: %v", violations)
+		}
+		return fmt.Sprintf("outer_sni=%q ext=0xfe0d(id=%d) ECHAccepted=true inner=%q alpn=%s",
+			echPublicHost, primaryKey.ConfigID, states[0].ServerName, states[0].NegotiatedProtocol), nil
+	})
+
+	// ECH 3: Stale --ech-config (id=1) -> Go server rejects & returns retry_configs (id=2) -> automatic recovery
+	runCase("ECH.RetryConfigsRecovery", func() (string, error) {
+		srv, sniffer, err := startECHServer(
+			[]tls.EncryptedClientHelloKey{freshKey.TLSKey},
+			map[string]*tls.Certificate{echRetryHost: &retryCert},
+			&publicCert,
+		)
+		if err != nil {
+			return "", err
+		}
+		defer srv.Stop()
+
+		cfgPath, err := writeECHConfig("ech-retry.yml", echRetryHost, srv.Port())
+		if err != nil {
+			return "", err
+		}
+		extra := []string{"--doh-server", dohSrv.URL(), "--no-doh-fallback", "--ech-config", staleKey.ConfigListBase64}
+		proc, outBuf, err := startAgent(cmdArgs, cfgPath, extra, envWithCA, verbose)
+		if err != nil {
+			return "", err
+		}
+		defer stopAgent(proc)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		if _, err := srv.WaitHost(ctx); err != nil {
+			dumpIfNotVerbose(verbose, "ECH.RetryConfigsRecovery", outBuf)
+			return "", err
+		}
+
+		obs := sniffer.Observations()
+		if len(obs) < 2 {
+			return "", fmt.Errorf("expected >=2 ClientHello attempts (stale id=%d then retry id=%d), got %+v", staleKey.ConfigID, freshKey.ConfigID, obs)
+		}
+		sawStale := false
+		sawFresh := false
+		for i, o := range obs {
+			if o.SNI == echRetryHost {
+				return "", fmt.Errorf("ClientHello[%d] leaked real hostname %q in plaintext SNI during retry recovery", i, echRetryHost)
+			}
+			if !o.HasSNI || o.SNI != echPublicHost || !o.HasECH || !o.HasECHConfigID {
+				return "", fmt.Errorf("ClientHello[%d] = %+v, want outer SNI=%q + ECH ext", i, o, echPublicHost)
+			}
+			if o.ECHConfigID == staleKey.ConfigID {
+				sawStale = true
+			}
+			if sawStale && o.ECHConfigID == freshKey.ConfigID {
+				sawFresh = true
+			}
+		}
+		if !sawStale || !sawFresh {
+			return "", fmt.Errorf("did not observe stale(id=%d)->fresh(id=%d) ECH retry progression: %+v", staleKey.ConfigID, freshKey.ConfigID, obs)
+		}
+
+		states := srv.TLSStates("ReportSystemInfo2")
+		if len(states) == 0 || !states[0].ECHAccepted || states[0].ServerName != echRetryHost || states[0].NegotiatedProtocol != "h2" {
+			return "", fmt.Errorf("server TLSStates = %+v, want ECHAccepted=true ServerName=%q NegotiatedProtocol=h2", states, echRetryHost)
+		}
+		if _, violations, _ := srv.AuthReport(); len(violations) > 0 {
+			return "", fmt.Errorf("auth violations: %v", violations)
+		}
+		return fmt.Sprintf("attempt1=id(%d,rejected) -> retry=id(%d,ECHAccepted=true) inner=%q leaked_sni=false",
+			staleKey.ConfigID, freshKey.ConfigID, states[0].ServerName), nil
+	})
+
+	// ECH 4: Untrusted inner CA MUST be rejected when insecure_tls=false (0 RPCs, no SNI leak)
+	runCase("ECH.RejectUntrustedInnerCA", func() (string, error) {
+		srv, sniffer, err := startECHServer(
+			[]tls.EncryptedClientHelloKey{primaryKey.TLSKey},
+			map[string]*tls.Certificate{echRealHost: &untrustedInnerCA.TLSCert},
+			&publicCert,
+		)
+		if err != nil {
+			return "", err
+		}
+		defer srv.Stop()
+
+		cfgPath, err := writeECHConfig("ech-untrusted-ca.yml", echRealHost, srv.Port())
+		if err != nil {
+			return "", err
+		}
+		extra := []string{"--doh-server", dohSrv.URL(), "--no-doh-fallback"}
+		proc, outBuf, err := startAgent(cmdArgs, cfgPath, extra, envWithCA, verbose)
+		if err != nil {
+			return "", err
+		}
+		defer stopAgent(proc)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+		if _, err := sniffer.WaitObservations(ctx, 1); err != nil {
+			dumpIfNotVerbose(verbose, "ECH.RejectUntrustedInnerCA", outBuf)
+			return "", fmt.Errorf("agent never dialed ECH server: %w", err)
+		}
+		time.Sleep(1500 * time.Millisecond)
+		obs := sniffer.Observations()
+		for i, o := range obs {
+			if o.SNI == echRealHost || !o.HasECH {
+				return "", fmt.Errorf("ClientHello[%d] leaked real SNI or dropped ECH: %+v", i, o)
+			}
+		}
+		if srv.HostCount() > 0 {
+			return "", errors.New("agent completed ReportSystemInfo2 over ECH against an untrusted inner CA!")
+		}
+		return fmt.Sprintf("outer_sni=%q ext=0xfe0d untrusted-inner-ca=rejected (0 RPCs)", echPublicHost), nil
+	})
+
+	// ECH 5: Wrong inner hostname (trusted CA, SAN=wrong.ech.test) MUST be rejected (0 RPCs, no SNI leak)
+	runCase("ECH.RejectWrongInnerHostname", func() (string, error) {
+		srv, sniffer, err := startECHServer(
+			[]tls.EncryptedClientHelloKey{primaryKey.TLSKey},
+			map[string]*tls.Certificate{echRealHost: &wrongCert},
+			&publicCert,
+		)
+		if err != nil {
+			return "", err
+		}
+		defer srv.Stop()
+
+		cfgPath, err := writeECHConfig("ech-wrong-host.yml", echRealHost, srv.Port())
+		if err != nil {
+			return "", err
+		}
+		extra := []string{"--doh-server", dohSrv.URL(), "--no-doh-fallback"}
+		proc, outBuf, err := startAgent(cmdArgs, cfgPath, extra, envWithCA, verbose)
+		if err != nil {
+			return "", err
+		}
+		defer stopAgent(proc)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+		if _, err := sniffer.WaitObservations(ctx, 1); err != nil {
+			dumpIfNotVerbose(verbose, "ECH.RejectWrongInnerHostname", outBuf)
+			return "", fmt.Errorf("agent never dialed ECH server: %w", err)
+		}
+		time.Sleep(1500 * time.Millisecond)
+		obs := sniffer.Observations()
+		for i, o := range obs {
+			if o.SNI == echRealHost || !o.HasECH {
+				return "", fmt.Errorf("ClientHello[%d] leaked real SNI or dropped ECH: %+v", i, o)
+			}
+		}
+		if srv.HostCount() > 0 {
+			return "", errors.New("agent accepted wrong-hostname inner cert over ECH!")
+		}
+		return fmt.Sprintf("outer_sni=%q ext=0xfe0d wrong-inner-san=rejected (0 RPCs)", echPublicHost), nil
+	})
+
+	fmt.Printf("Summary: %d/%d ECH checks passed\n", passed, total)
+	if len(failures) > 0 {
+		return fmt.Errorf("%d/%d ECH checks failed:\n  - %s", len(failures), total, strings.Join(failures, "\n  - "))
 	}
 	return nil
 }

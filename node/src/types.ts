@@ -95,6 +95,10 @@ export interface AgentConfig {
   sni?: string;
   /** Opt-in retry with real SNI on handshake alert/EOF or hostname mismatch (default false, fail-closed). */
   sni_fallback?: boolean;
+  /** Enable automatic TLS 1.3 ECH (RFC 9849) via DoH HTTPS TYPE 65 records (default true). */
+  ech?: boolean;
+  /** Explicit base64-encoded RFC 9849 ECHConfigList override (default ""). */
+  ech_config?: string;
   /** Optional custom root CA PEM certificates for TLS bridge & DoH HTTPS requests (omit to use system CAs + NODE_EXTRA_CA_CERTS). */
   rootCertificates?: Buffer | string | ReadonlyArray<Buffer | string>;
 }
@@ -106,6 +110,8 @@ export interface StealthConfig {
   hide_sni: boolean;
   sni: string;
   sni_fallback: boolean;
+  ech: boolean;
+  ech_config: string;
 }
 
 export interface ResolvedAgentConfig extends UpstreamAgentConfig, StealthConfig {

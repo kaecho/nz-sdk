@@ -1,6 +1,6 @@
 {
   "name": "nz-sdk",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Wire-compatible native Node.js/TypeScript SDK and CLI for Nezha Monitoring Agent (nezhahq/agent)",
   "license": "MIT",
   "type": "module",

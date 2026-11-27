@@ -16,6 +16,8 @@ from urllib.parse import urlparse
 
 import httpx
 
+from .hpke import pick_ech_config
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_DOH_SERVERS: tuple[str, ...] = (
@@ -327,6 +329,10 @@ class DoHResolver:
         self._sticky_server: str | None = None
         # key: normalized host -> (ips, expires_monotonic)
         self._cache: dict[str, tuple[list[str], float]] = {}
+        # key: normalized host -> (https_records, expires_monotonic)
+        self._https_cache: dict[str, tuple[list[HTTPSRecord], float]] = {}
+        # key: normalized host -> (ech_config_list_bytes, expires_monotonic) from retry_configs
+        self._ech_override_cache: dict[str, tuple[bytes, float]] = {}
 
         for url in self._servers:
             host = urlparse(url).hostname or ""
@@ -345,12 +351,28 @@ class DoHResolver:
         return self._sticky_server
 
     def invalidate(self, hostname: str) -> None:
-        """Remove *hostname* from the TTL cache (e.g. after TCP connection failure)."""
+        """Remove *hostname* from IP and HTTPS/ECH TTL caches (e.g. after TCP dial failure)."""
         key = hostname.strip().rstrip(".").lower()
         self._cache.pop(key, None)
+        self._https_cache.pop(key, None)
+        self._ech_override_cache.pop(key, None)
 
     def clear_cache(self) -> None:
         self._cache.clear()
+        self._https_cache.clear()
+        self._ech_override_cache.clear()
+
+    def update_ech_config_cache(
+        self,
+        hostname: str,
+        ech_config_list: bytes,
+        *,
+        ttl: int = DOH_DEFAULT_TTL,
+    ) -> None:
+        """Store freshly authenticated ``retry_configs`` for *hostname* in memory."""
+        key = hostname.strip().rstrip(".").lower()
+        effective_ttl = max(DOH_MIN_TTL, min(DOH_MAX_TTL, ttl))
+        self._ech_override_cache[key] = (bytes(ech_config_list), time.monotonic() + effective_ttl)
 
     def _get_cached(self, key: str) -> list[str] | None:
         entry = self._cache.get(key)
@@ -541,11 +563,55 @@ class DoHResolver:
         raise DoHResolutionError(f"DoH resolution failed for {cleaned!r}")
 
     async def resolve_https_record(self, hostname: str) -> list[HTTPSRecord]:
-        """Resolve DNS HTTPS (TYPE 65) records via RFC 8484 (future ECH hook)."""
+        """Resolve and cache DNS HTTPS (TYPE 65) records via RFC 8484."""
         cleaned = hostname.strip().rstrip(".")
         if should_bypass_doh(cleaned):
             return []
+        key = cleaned.lower()
+        now = time.monotonic()
+        cached = self._https_cache.get(key)
+        if cached is not None:
+            recs, expires_at = cached
+            if now < expires_at:
+                return list(recs)
+            self._https_cache.pop(key, None)
+
         ans = await self._query_qtype(cleaned, QTYPE_HTTPS)
         if ans is not None and ans.rcode == RCODE_NOERROR:
-            return list(ans.https_records)
+            recs = list(ans.https_records)
+            ttl = (
+                DOH_DEFAULT_TTL
+                if ans.min_ttl is None
+                else max(DOH_MIN_TTL, min(DOH_MAX_TTL, ans.min_ttl))
+            )
+            if len(self._https_cache) >= self._max_cache_entries:
+                oldest = next(iter(self._https_cache))
+                self._https_cache.pop(oldest, None)
+            self._https_cache[key] = (recs, time.monotonic() + ttl)
+            return list(recs)
         return []
+
+    async def resolve_ech_config(self, hostname: str) -> bytes | None:
+        """Resolve and cache the first supported RFC 9849 ``ECHConfigList`` for *hostname*."""
+        cleaned = hostname.strip().rstrip(".")
+        if should_bypass_doh(cleaned):
+            return None
+        key = cleaned.lower()
+        now = time.monotonic()
+        override = self._ech_override_cache.get(key)
+        if override is not None:
+            raw_override, expires_at = override
+            if now < expires_at:
+                return raw_override
+            self._ech_override_cache.pop(key, None)
+
+        records = await self.resolve_https_record(cleaned)
+        for rec in records:
+            if not rec.ech:
+                continue
+            try:
+                if pick_ech_config(rec.ech) is not None:
+                    return rec.ech
+            except ValueError:
+                continue
+        return None

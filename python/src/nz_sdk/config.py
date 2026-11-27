@@ -17,6 +17,7 @@ from urllib.parse import urlparse
 import yaml
 
 from .doh import DEFAULT_DOH_SERVERS
+from .hpke import decode_ech_config_base64
 
 # Exact upstream config.yml / ReportConfig JSON snake_case keys.
 UPSTREAM_CONFIG_KEYS: tuple[str, ...] = (
@@ -52,6 +53,8 @@ STEALTH_CONFIG_KEYS: tuple[str, ...] = (
     "doh",
     "doh_servers",
     "doh_fallback_system_dns",
+    "ech",
+    "ech_config",
     "hide_sni",
     "sni",
     "sni_fallback",
@@ -76,6 +79,7 @@ _BOOL_KEYS: frozenset[str] = frozenset(
         "use_atomgit_to_upgrade",
         "doh",
         "doh_fallback_system_dns",
+        "ech",
         "hide_sni",
         "sni_fallback",
     }
@@ -316,6 +320,8 @@ class AgentConfig:
     doh: bool = True
     doh_servers: list[str] = field(default_factory=lambda: list(DEFAULT_DOH_SERVERS))
     doh_fallback_system_dns: bool = True
+    ech: bool = True
+    ech_config: str = ""
     hide_sni: bool = True
     sni: str = ""
     sni_fallback: bool = False
@@ -427,6 +433,7 @@ class AgentConfig:
         self.doh_fallback_system_dns = _parse_bool(
             self.doh_fallback_system_dns, "doh_fallback_system_dns"
         )
+        self.ech = _parse_bool(self.ech, "ech")
         self.hide_sni = _parse_bool(self.hide_sni, "hide_sni")
         self.sni_fallback = _parse_bool(self.sni_fallback, "sni_fallback")
 
@@ -442,6 +449,17 @@ class AgentConfig:
                 )
             cleaned_doh.append(url_str)
         self.doh_servers = cleaned_doh if cleaned_doh else list(DEFAULT_DOH_SERVERS)
+
+        if not isinstance(self.ech_config, str):
+            raise ConfigValidationError(
+                f"ech_config must be a base64 string, got: {self.ech_config!r}"
+            )
+        self.ech_config = self.ech_config.strip()
+        if self.ech_config:
+            try:
+                decode_ech_config_base64(self.ech_config)
+            except ValueError as exc:
+                raise ConfigValidationError(f"invalid ech_config: {exc}") from exc
 
         if not isinstance(self.sni, str):
             raise ConfigValidationError(f"sni must be a string, got: {self.sni!r}")
@@ -486,6 +504,10 @@ class AgentConfig:
             out["doh_servers"] = list(self.doh_servers)
         if self.doh_fallback_system_dns is not True:
             out["doh_fallback_system_dns"] = bool(self.doh_fallback_system_dns)
+        if self.ech is not True:
+            out["ech"] = bool(self.ech)
+        if self.ech_config != "":
+            out["ech_config"] = self.ech_config
         if self.hide_sni is not True:
             out["hide_sni"] = bool(self.hide_sni)
         if self.sni != "":

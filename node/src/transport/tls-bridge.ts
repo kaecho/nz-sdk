@@ -1,6 +1,16 @@
 import net from 'node:net';
+import type { Duplex } from 'node:stream';
 import tls from 'node:tls';
 import type { Logger } from '../types.js';
+import { shouldBypassDoH } from './doh.js';
+import { pickEchConfig } from './ech-config.js';
+import {
+  EchRejectionError,
+  Tls13CertificateTrustError,
+  Tls13HostnameMismatchError,
+  connectTls13Ech,
+  type Tls13EchSocket,
+} from './tls13-ech.js';
 
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
 
@@ -92,6 +102,14 @@ export interface LoopbackTlsBridgeOptions {
   remotePort: number;
   resolveIps: () => Promise<string[]>;
   onAllIpsFailed?: () => void;
+  /** Enable automatic TLS 1.3 ECH via DoH HTTPS (TYPE 65) records (default true). */
+  ech?: boolean;
+  /** Explicit raw ECHConfigList bytes (priority 1 override). */
+  echConfig?: Buffer | null;
+  /** Resolves ECHConfigList bytes from DoH HTTPS (TYPE 65) records when ech=true. */
+  resolveEchConfig?: () => Promise<Buffer | null>;
+  /** Called when authenticated ECH retry_configs are received so DoH cache can be refreshed. */
+  onEchRetryConfigs?: (retryConfigs: Buffer) => void;
   hideSni: boolean;
   sni: string;
   sniFallback: boolean;
@@ -102,21 +120,26 @@ export interface LoopbackTlsBridgeOptions {
 }
 
 /**
- * In-process loopback TLS bridge (127.0.0.1:0 -> outbound TLS >= 1.2 + ALPN h2).
+ * In-process loopback TLS bridge (127.0.0.1:0 -> outbound TLS >= 1.2 / TLS 1.3 ECH + ALPN h2).
  *
- * Allows `@grpc/grpc-js` to dial plaintext HTTP/2 on loopback with `grpc.default_authority`
- * set to `<real_host>:<port>` while outbound TLS cleanly omits extension `0x0000` (SNI) or
- * sends a decoy SNI, yet still verifies the full CA chain and RFC 6125 SAN/CN against `realHost`
- * BEFORE a single HTTP/2 byte is forwarded.
+ * Smart Stealth Priority Chain (ECH_SPEC §3.2):
+ *   1. Explicit echConfig -> TLS 1.3 ECH
+ *   2. Explicit decoy sni -> Stdlib TLS with servername=sni
+ *   3. Default ech=true + DoH HTTPS (TYPE 65) supported ECHConfigList -> TLS 1.3 ECH
+ *   4. Default hideSni=true -> Stdlib TLS with servername omitted (0x0000 absent)
+ *   5. hideSni=false -> Stdlib TLS with servername=realHost (omitted if IP)
  */
 export class LoopbackTlsBridge {
   private server: net.Server | null = null;
   private boundPort = 0;
   private closed = false;
-  private readonly activeSockets = new Set<net.Socket>();
+  private readonly activeSockets = new Set<Duplex>();
+  private runtimeEchConfig: Buffer | null;
   public lastError: Error | null = null;
 
-  constructor(private readonly options: LoopbackTlsBridgeOptions) {}
+  constructor(private readonly options: LoopbackTlsBridgeOptions) {
+    this.runtimeEchConfig = options.echConfig ? Buffer.from(options.echConfig) : null;
+  }
 
   get port(): number {
     return this.boundPort;
@@ -280,12 +303,108 @@ export class LoopbackTlsBridge {
     });
   }
 
-  private async connectWithFailover(): Promise<tls.TLSSocket> {
+  private async resolveActiveEchConfig(): Promise<Buffer | null> {
+    // Priority 1: explicit ech_config override
+    if (this.runtimeEchConfig && this.runtimeEchConfig.length > 0) {
+      return this.runtimeEchConfig;
+    }
+    // Priority 2: explicit decoy sni overrides automatic DoH ECH
+    if (this.options.sni.trim().length > 0) {
+      return null;
+    }
+    // Priority 3: default ech=true + non-IP/non-localhost + DoH HTTPS (TYPE 65) ECHConfigList
+    const echEnabled = this.options.ech ?? true;
+    if (!echEnabled || shouldBypassDoH(this.options.realHost) || !this.options.resolveEchConfig) {
+      return null;
+    }
+    try {
+      const fetched = await this.options.resolveEchConfig();
+      if (fetched && pickEchConfig(fetched)) {
+        return fetched;
+      }
+    } catch {
+      // No usable HTTPS/ECH record -> gracefully fall through to Priority 4 (hide_sni)
+    }
+    return null;
+  }
+
+  private async dialOutboundEch(
+    ip: string,
+    echConfigList: Buffer
+  ): Promise<Tls13EchSocket | tls.TLSSocket> {
+    const timeoutMs = this.options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
+    const dialOnce = (cfgBytes: Buffer) =>
+      connectTls13Ech({
+        host: ip,
+        port: this.options.remotePort,
+        realHost: this.options.realHost,
+        echConfigList: cfgBytes,
+        alpn: ['h2'],
+        insecureTls: this.options.insecureTls,
+        rootCertificates: this.options.rootCertificates,
+        timeoutMs,
+      });
+
+    try {
+      return await dialOnce(echConfigList);
+    } catch (err) {
+      if (err instanceof EchRejectionError && err.retryConfigs && pickEchConfig(err.retryConfigs)) {
+        // Authenticated retry_configs received (outer server cert already verified against public_name!)
+        this.options.logger?.info(
+          `ECH rejected for ${this.options.realHost}; retrying once with authenticated retry_configs`
+        );
+        if (this.runtimeEchConfig) {
+          this.runtimeEchConfig = Buffer.from(err.retryConfigs);
+        }
+        this.options.onEchRetryConfigs?.(err.retryConfigs);
+        try {
+          return await dialOnce(err.retryConfigs);
+        } catch (retryErr) {
+          return this.handleEchFailure(ip, retryErr);
+        }
+      }
+      return this.handleEchFailure(ip, err);
+    }
+  }
+
+  private async handleEchFailure(ip: string, err: unknown): Promise<tls.TLSSocket> {
+    const error = err instanceof Error ? err : new Error(String(err));
+
+    // Never fall back on TCP connect errors (try next IP) or CA/inner-hostname verification errors!
+    if (
+      isTcpConnectError(error) ||
+      error instanceof Tls13CertificateTrustError ||
+      error instanceof Tls13HostnameMismatchError ||
+      isCaTrustError(error) ||
+      isHostnameMismatchError(error)
+    ) {
+      throw error;
+    }
+
+    const canFallback =
+      this.options.sniFallback && net.isIP(this.options.realHost) === 0;
+    if (canFallback) {
+      this.options.logger?.warn(
+        `TLS 1.3 ECH handshake failed for ${this.options.realHost}; retrying with real SNI because sni_fallback=true (${error.message})`
+      );
+      return this.dialOutboundTls(ip, this.options.realHost);
+    }
+
+    this.options.logger?.error(
+      `TLS 1.3 ECH handshake failed for ${this.options.realHost} (fail-closed, sni_fallback=false). ` +
+        `Options: (1) check server ECH config / DoH HTTPS record, (2) disable ECH with --no-ech / ech: false, ` +
+        `or (3) enable --sni-fallback / sni_fallback: true to retry with real SNI. Underlying error: ${error.message}`
+    );
+    throw error;
+  }
+
+  private async connectWithFailover(): Promise<Duplex & { setNoDelay(noDelay?: boolean): void }> {
     const ips = await this.options.resolveIps();
     if (ips.length === 0) {
       throw new Error(`No IP addresses resolved for ${this.options.realHost}`);
     }
 
+    const activeEchConfig = await this.resolveActiveEchConfig();
     const primarySni = this.computePrimaryWireSni();
     const sniHiddenMode = this.canAttemptSniFallback();
     let lastErr: Error = new Error('TLS connection failed');
@@ -294,6 +413,20 @@ export class LoopbackTlsBridge {
     for (const ip of ips) {
       if (this.closed) {
         throw new Error('Loopback TLS bridge closed');
+      }
+
+      if (activeEchConfig) {
+        try {
+          return await this.dialOutboundEch(ip, activeEchConfig);
+        } catch (err) {
+          const error = err instanceof Error ? err : new Error(String(err));
+          lastErr = error;
+          if (isTcpConnectError(error)) {
+            continue;
+          }
+          allTcpFailed = false;
+          throw error;
+        }
       }
 
       try {
@@ -366,7 +499,7 @@ export class LoopbackTlsBridge {
       // Prevent unhandled socket error crashes
     });
 
-    let remote: tls.TLSSocket;
+    let remote: Duplex & { setNoDelay(noDelay?: boolean): void };
     try {
       remote = await this.connectWithFailover();
     } catch (err) {

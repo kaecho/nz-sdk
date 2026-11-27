@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 
 from ._x509 import CertificateHostnameMismatchError, verify_cert_hostname
 from .agent import NezhaAgent, SyncNezhaAgent
@@ -25,8 +25,23 @@ from .doh import (
     HTTPSRecord,
     should_bypass_doh,
 )
+from .hpke import (
+    ECHConfig,
+    HPKEContext,
+    decode_ech_config_base64,
+    parse_ech_config_list,
+    pick_ech_config,
+)
 from .metrics import PsutilCollector
 from .stealth_bridge import LoopbackTLSBridge
+from .tls13_ech import (
+    ECHRejectedError,
+    TLS13CertificateError,
+    TLS13ECHConnection,
+    TLS13Error,
+    TLS13HostnameMismatchError,
+    open_tls13_ech_connection,
+)
 from .types import (
     GeoIPInfo,
     GPUStat,
@@ -68,8 +83,11 @@ __all__ = [
     "DEFAULT_DOH_SERVERS",
     "DoHResolutionError",
     "DoHResolver",
+    "ECHConfig",
+    "ECHRejectedError",
     "GPUStat",
     "GeoIPInfo",
+    "HPKEContext",
     "HTTPSRecord",
     "HostInfo",
     "HostState",
@@ -81,6 +99,10 @@ __all__ = [
     "SensorTemperature",
     "SyncNezhaAgent",
     "SystemCollector",
+    "TLS13CertificateError",
+    "TLS13ECHConnection",
+    "TLS13Error",
+    "TLS13HostnameMismatchError",
     "TaskHandler",
     "TaskRequest",
     "TaskResponse",
@@ -107,10 +129,14 @@ __all__ = [
     "TaskTypeUpgrade",
     "UPSTREAM_CONFIG_KEYS",
     "build_auth_metadata",
+    "decode_ech_config_base64",
     "generate_uuid",
     "is_valid_transfer_secret",
     "is_valid_uuid",
     "load_config",
+    "open_tls13_ech_connection",
+    "parse_ech_config_list",
+    "pick_ech_config",
     "save_config",
     "should_bypass_doh",
     "verify_cert_hostname",

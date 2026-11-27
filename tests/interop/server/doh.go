@@ -35,6 +35,7 @@ type MockDoHServer struct {
 	srv      *httptest.Server
 	mu       sync.Mutex
 	records  map[string][]net.IP // lowercase domain -> IPv4/IPv6 answers
+	httpsECH map[string][]byte   // lowercase domain -> RFC 9849 ECHConfigList bytes
 	queries  []DoHQueryRecord
 	postHits int
 }
@@ -47,7 +48,8 @@ func StartMockDoHServer(bundle *CertBundle, staticRecords map[string][]net.IP) *
 		norm[strings.ToLower(strings.TrimSuffix(k, "."))] = append([]net.IP(nil), v...)
 	}
 	m := &MockDoHServer{
-		records: norm,
+		records:  norm,
+		httpsECH: make(map[string][]byte),
 	}
 
 	ts := httptest.NewUnstartedServer(http.HandlerFunc(m.handleDNSQuery))
@@ -58,6 +60,21 @@ func StartMockDoHServer(bundle *CertBundle, staticRecords map[string][]net.IP) *
 	ts.StartTLS()
 	m.srv = ts
 	return m
+}
+
+// SetECHConfigList configures (or clears when empty) an RFC 9460 HTTPS (TYPE 65)
+// SvcParamKey 5 (ech) record for domain. Domains without an ECH config continue
+// returning NOERROR with 0 answers on HTTPS queries so non-ECH stealth tests
+// keep their exact behavior.
+func (m *MockDoHServer) SetECHConfigList(domain string, echConfigList []byte) {
+	norm := strings.ToLower(strings.TrimSuffix(domain, "."))
+	m.mu.Lock()
+	if len(echConfigList) == 0 {
+		delete(m.httpsECH, norm)
+	} else {
+		m.httpsECH[norm] = append([]byte(nil), echConfigList...)
+	}
+	m.mu.Unlock()
 }
 
 // URL returns the full RFC 8484 endpoint URL (https://127.0.0.1:<port>/dns-query).
@@ -139,10 +156,12 @@ func (m *MockDoHServer) handleDNSQuery(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost {
 		m.postHits++
 	}
-	ips, exists := m.records[normName]
+	ips, hasIPs := m.records[normName]
+	echCfg, hasECH := m.httpsECH[normName]
+	exists := hasIPs || hasECH
 	m.mu.Unlock()
 
-	wireResp := buildDNSResponse(txID, wireReq[12:qEnd], qtype, qclass, exists, ips)
+	wireResp := buildDNSResponse(txID, wireReq[12:qEnd], qtype, qclass, exists, ips, echCfg)
 	w.Header().Set("Content-Type", "application/dns-message")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(wireResp)
@@ -186,20 +205,28 @@ func parseDNSQuestion(pkt []byte) (txID uint16, name string, qtype uint16, qclas
 	return txID, strings.Join(labels, "."), qtype, qclass, qEnd, nil
 }
 
-func buildDNSResponse(txID uint16, rawQuestion []byte, qtype uint16, qclass uint16, exists bool, ips []net.IP) []byte {
+func buildDNSResponse(txID uint16, rawQuestion []byte, qtype uint16, qclass uint16, exists bool, ips []net.IP, echCfg []byte) []byte {
 	var answers [][]byte
 	if exists && qclass == dnsClassIN {
-		for _, ip := range ips {
-			if qtype == dnsTypeA {
+		switch qtype {
+		case dnsTypeA:
+			for _, ip := range ips {
 				if v4 := ip.To4(); v4 != nil {
 					answers = append(answers, encodeDNSAnswer(dnsTypeA, 120, v4))
 				}
-			} else if qtype == dnsTypeAAAA {
+			}
+		case dnsTypeAAAA:
+			for _, ip := range ips {
 				if ip.To4() == nil {
 					if v6 := ip.To16(); v6 != nil {
 						answers = append(answers, encodeDNSAnswer(dnsTypeAAAA, 120, v6))
 					}
 				}
+			}
+		case dnsTypeHTTPS:
+			if len(echCfg) > 0 {
+				rdata := EncodeHTTPSRData([]string{"h2"}, ips, echCfg)
+				answers = append(answers, encodeDNSAnswer(dnsTypeHTTPS, 120, rdata))
 			}
 		}
 	}

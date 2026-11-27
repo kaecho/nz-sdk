@@ -370,6 +370,12 @@ interface CacheEntry {
   expiresAtMs: number;
 }
 
+interface HttpsCacheEntry {
+  records: HttpsSvcRecord[];
+  echConfigList: Buffer | null;
+  expiresAtMs: number;
+}
+
 export interface DoHResolverOptions {
   servers?: readonly string[];
   fallbackSystemDns?: boolean;
@@ -518,6 +524,7 @@ export class DoHResolver {
   private readonly systemLookup: (hostname: string) => Promise<string[]>;
 
   private readonly cache = new Map<string, CacheEntry>();
+  private readonly httpsCache = new Map<string, HttpsCacheEntry>();
   private stickyServer: string | null = null;
   private loggedHostnameServers = false;
 
@@ -539,11 +546,65 @@ export class DoHResolver {
   }
 
   invalidate(hostname: string): void {
-    this.cache.delete(normalizeHostname(hostname));
+    const key = normalizeHostname(hostname);
+    this.cache.delete(key);
+    this.httpsCache.delete(key);
   }
 
   clearCache(): void {
     this.cache.clear();
+    this.httpsCache.clear();
+  }
+
+  updateEchConfigCache(
+    hostname: string,
+    echConfigList: Buffer,
+    ttlSec = DEFAULT_CACHE_TTL_SEC,
+    nowMs = Date.now()
+  ): void {
+    const key = normalizeHostname(hostname);
+    if (!key) return;
+    const clampedTtl = Math.min(MAX_CACHE_TTL_SEC, Math.max(MIN_CACHE_TTL_SEC, ttlSec));
+    const prev = this.httpsCache.get(key);
+    this.putHttpsCache(key, prev?.records ?? [], Buffer.from(echConfigList), clampedTtl, nowMs);
+  }
+
+  private getCachedHttps(key: string, nowMs = Date.now()): HttpsCacheEntry | null {
+    const entry = this.httpsCache.get(key);
+    if (!entry) return null;
+    if (nowMs >= entry.expiresAtMs) {
+      this.httpsCache.delete(key);
+      return null;
+    }
+    return entry;
+  }
+
+  private putHttpsCache(
+    key: string,
+    records: HttpsSvcRecord[],
+    echConfigList: Buffer | null,
+    ttlSec: number,
+    nowMs = Date.now()
+  ): void {
+    if (this.httpsCache.size >= MAX_CACHE_ENTRIES) {
+      for (const [k, v] of this.httpsCache.entries()) {
+        if (nowMs >= v.expiresAtMs) {
+          this.httpsCache.delete(k);
+        }
+      }
+      if (this.httpsCache.size >= MAX_CACHE_ENTRIES) {
+        const oldestKey = this.httpsCache.keys().next().value;
+        if (oldestKey !== undefined) {
+          this.httpsCache.delete(oldestKey);
+        }
+      }
+    }
+    const clampedTtl = Math.min(MAX_CACHE_TTL_SEC, Math.max(MIN_CACHE_TTL_SEC, ttlSec));
+    this.httpsCache.set(key, {
+      records: [...records],
+      echConfigList: echConfigList ? Buffer.from(echConfigList) : null,
+      expiresAtMs: nowMs + clampedTtl * 1000,
+    });
   }
 
   private getCached(key: string, nowMs = Date.now()): string[] | null {
@@ -601,7 +662,8 @@ export class DoHResolver {
    */
   private async raceResolvers(
     wireQuery: Buffer,
-    hasUsefulRecords: (resp: ParsedDnsResponse) => boolean
+    hasUsefulRecords: (resp: ParsedDnsResponse) => boolean,
+    nodataGraceMs = 0
   ): Promise<{ resp: ParsedDnsResponse | null; allFailed: boolean; errors: Error[] }> {
     this.logHostnameResolversOnce();
 
@@ -619,6 +681,7 @@ export class DoHResolver {
       let validEmptyResp: ParsedDnsResponse | null = null;
       const errors: Error[] = [];
       let hedgeTimer: ReturnType<typeof setTimeout> | null = null;
+      let nodataTimer: ReturnType<typeof setTimeout> | null = null;
 
       const finish = (
         resp: ParsedDnsResponse | null,
@@ -627,6 +690,7 @@ export class DoHResolver {
         if (settled) return;
         settled = true;
         if (hedgeTimer) clearTimeout(hedgeTimer);
+        if (nodataTimer) clearTimeout(nodataTimer);
         raceAbort.abort();
         resolve({ resp, allFailed, errors });
       };
@@ -659,6 +723,18 @@ export class DoHResolver {
             if (resp.rcode === 0 || resp.rcode === 3) {
               if (!validEmptyResp || resp.rcode === 0) {
                 validEmptyResp = resp;
+              }
+              if (resp.rcode === 0 && nodataGraceMs > 0 && !nodataTimer) {
+                if (serverUrl === this.stickyServer) {
+                  finish(resp, false);
+                  return;
+                }
+                nodataTimer = setTimeout(() => {
+                  finish(validEmptyResp, false);
+                }, nodataGraceMs);
+                if (typeof nodataTimer.unref === 'function') {
+                  nodataTimer.unref();
+                }
               }
             } else {
               errors.push(new Error(`DoH ${serverUrl} returned RCODE=${resp.rcode}`));
@@ -801,18 +877,52 @@ export class DoHResolver {
   }
 
   /**
-   * Forward-compatible RFC 9460 HTTPS (TYPE 65) record query helper (extracts ALPN & ECH SvcParams).
+   * RFC 9460 HTTPS (TYPE 65) record query & TTL cache (extracts ALPN & ECHConfigList SvcParam key 5).
+   * Bypasses IP literals and localhost/*.local without touching DoH or system DNS.
    */
   async resolveHttpsRecord(hostname: string): Promise<HttpsSvcRecord[]> {
     const norm = normalizeHostname(hostname);
     if (!norm || shouldBypassDoH(norm)) {
       return [];
     }
+    const cached = this.getCachedHttps(norm);
+    if (cached) {
+      return [...cached.records];
+    }
     const query = encodeDnsQuery(norm, DNS_TYPE_HTTPS);
-    const { resp } = await this.raceResolvers(query, (r) => r.httpsRecords.length > 0);
+    const { resp } = await this.raceResolvers(
+      query,
+      (r) => r.httpsRecords.length > 0,
+      300
+    );
     if (!resp || resp.rcode !== 0) {
       return [];
     }
-    return resp.httpsRecords;
+    const records = resp.httpsRecords;
+    const echRec = records.find((r) => r.ech && r.ech.length > 0);
+    let minTtl = Number.POSITIVE_INFINITY;
+    for (const r of records) {
+      if (r.ttl > 0 && r.ttl < minTtl) minTtl = r.ttl;
+    }
+    const ttlSec = Number.isFinite(minTtl) ? minTtl : DEFAULT_CACHE_TTL_SEC;
+    this.putHttpsCache(norm, records, echRec?.ech ?? null, ttlSec);
+    return [...records];
+  }
+
+  /**
+   * Resolves and caches the raw ECHConfigList bytes (SvcParam key 5) from DoH HTTPS (TYPE 65) records.
+   */
+  async resolveEchConfigList(hostname: string): Promise<Buffer | null> {
+    const norm = normalizeHostname(hostname);
+    if (!norm || shouldBypassDoH(norm)) {
+      return null;
+    }
+    const cached = this.getCachedHttps(norm);
+    if (cached) {
+      return cached.echConfigList ? Buffer.from(cached.echConfigList) : null;
+    }
+    const records = await this.resolveHttpsRecord(norm);
+    const echRec = records.find((r) => r.ech && r.ech.length > 0);
+    return echRec?.ech ? Buffer.from(echRec.ech) : null;
   }
 }

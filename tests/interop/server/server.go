@@ -20,6 +20,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 	protoimpl "google.golang.org/protobuf/proto"
 )
@@ -39,8 +40,9 @@ type ServerConfig struct {
 	ExpectedUUID      string
 	DashboardBootTime uint64
 	GeoIPCountryCode  string
-	TLSBundle         *CertBundle      // if non-nil (and TLSCert nil), serve gRPC over TLS using TLSBundle.TLSCert
+	TLSBundle         *CertBundle      // if non-nil (and TLSConfig/TLSCert nil), serve gRPC over TLS using TLSBundle.TLSCert
 	TLSCert           *tls.Certificate // explicit TLS leaf cert override (e.g., for stealth domain/wrong-host tests)
+	TLSConfig         *tls.Config      // full custom TLS config override (e.g., Go 1.24+/1.27 native TLS 1.3 ECH server)
 	Listener          net.Listener     // optional custom listener (e.g., ClientHello sniffer listener)
 }
 
@@ -56,6 +58,7 @@ type InteropServer struct {
 	mu               sync.Mutex
 	authCounts       map[string]int
 	authorities      map[string][]string
+	tlsStates        map[string][]tls.ConnectionState
 	authViolations   []string
 	hosts            []*pb.Host
 	states           []*pb.State
@@ -95,7 +98,10 @@ func NewInteropServer(cfg ServerConfig) (*InteropServer, error) {
 	}
 
 	var opts []grpc.ServerOption
-	if cfg.TLSCert != nil {
+	if cfg.TLSConfig != nil {
+		creds := credentials.NewTLS(cfg.TLSConfig)
+		opts = append(opts, grpc.Creds(creds))
+	} else if cfg.TLSCert != nil {
 		creds := credentials.NewServerTLSFromCert(cfg.TLSCert)
 		opts = append(opts, grpc.Creds(creds))
 	} else if cfg.TLSBundle != nil {
@@ -109,6 +115,7 @@ func NewInteropServer(cfg ServerConfig) (*InteropServer, error) {
 		listener:        lis,
 		authCounts:      make(map[string]int),
 		authorities:     make(map[string][]string),
+		tlsStates:       make(map[string][]tls.ConnectionState),
 		noResultTaskIDs: make(map[uint64]bool),
 		taskWaiters:     make(map[uint64]chan *pb.TaskResult),
 		ioHandlers:      make(map[string]IOStreamHandler),
@@ -205,10 +212,21 @@ func (s *InteropServer) checkAuth(ctx context.Context, rpcName string) error {
 		authHeader = strings.TrimSpace(authVals[0])
 	}
 
+	var tlsState *tls.ConnectionState
+	if p, ok := peer.FromContext(ctx); ok && p != nil {
+		if ti, ok := p.AuthInfo.(credentials.TLSInfo); ok {
+			st := ti.State
+			tlsState = &st
+		}
+	}
+
 	s.mu.Lock()
 	s.authCounts[rpcName]++
 	if authHeader != "" {
 		s.authorities[rpcName] = append(s.authorities[rpcName], authHeader)
+	}
+	if tlsState != nil {
+		s.tlsStates[rpcName] = append(s.tlsStates[rpcName], *tlsState)
 	}
 	s.mu.Unlock()
 	return nil
@@ -219,6 +237,13 @@ func (s *InteropServer) Authorities(rpcName string) []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]string(nil), s.authorities[rpcName]...)
+}
+
+// TLSStates returns all observed tls.ConnectionState snapshots for the given RPC.
+func (s *InteropServer) TLSStates(rpcName string) []tls.ConnectionState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]tls.ConnectionState(nil), s.tlsStates[rpcName]...)
 }
 
 // HostCount returns the number of ReportSystemInfo2 calls received.

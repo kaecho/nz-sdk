@@ -8,6 +8,7 @@ import * as protoLoader from '@grpc/proto-loader';
 import {
   DoHResolver,
   LoopbackTlsBridge,
+  decodeEchConfigBase64,
   shouldBypassDoH,
 } from './transport/index.js';
 import type {
@@ -369,6 +370,8 @@ export async function createStealthNezhaConnection(
   // TLS enabled
   const isIpHost = net.isIP(endpoint.host) !== 0;
   const needsBridge =
+    config.ech ||
+    config.ech_config.length > 0 ||
     config.hide_sni ||
     config.sni.length > 0 ||
     config.doh ||
@@ -415,6 +418,9 @@ export async function createStealthNezhaConnection(
     return resolveSystemDnsIps(endpoint.host);
   };
 
+  const explicitEchConfig =
+    config.ech_config.length > 0 ? decodeEchConfigBase64(config.ech_config) : null;
+
   const bridge = new LoopbackTlsBridge({
     realHost: endpoint.host,
     remotePort: endpoint.port,
@@ -422,6 +428,17 @@ export async function createStealthNezhaConnection(
     onAllIpsFailed: () => {
       if (config.doh && !isIpHost) {
         dohResolver.invalidate(endpoint.host);
+      }
+    },
+    ech: config.ech,
+    echConfig: explicitEchConfig,
+    resolveEchConfig:
+      config.ech && config.doh && !isIpHost
+        ? () => dohResolver.resolveEchConfigList(endpoint.host)
+        : undefined,
+    onEchRetryConfigs: (retryConfigs) => {
+      if (config.doh && !isIpHost) {
+        dohResolver.updateEchConfigCache(endpoint.host, retryConfigs);
       }
     },
     hideSni: config.hide_sni,
