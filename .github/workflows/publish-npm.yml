@@ -15,6 +15,10 @@ on:
         description: "Run npm publish --dry-run without publishing"
         type: boolean
         default: false
+      stage:
+        description: "Stage package via npm stage publish instead of direct publish"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -76,7 +80,16 @@ jobs:
       - name: Dry-run npm publish
         if: github.event_name == 'workflow_dispatch' && inputs.dry_run
         working-directory: node
-        run: npm publish --access public --dry-run --tag "${{ inputs.tag || 'latest' }}"
+        env:
+          STAGE_MODE: ${{ inputs.stage }}
+          DIST_TAG: ${{ inputs.tag || 'latest' }}
+        run: |
+          if [ "$STAGE_MODE" = "true" ]; then
+            npm install -g npm@latest
+            npm stage publish --access public --dry-run --tag "$DIST_TAG"
+          else
+            npm publish --access public --dry-run --tag "$DIST_TAG"
+          fi
 
       - name: Detect npm authentication mode
         id: auth
@@ -96,9 +109,16 @@ jobs:
         working-directory: node
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          STAGE_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.stage }}
+          DIST_TAG: ${{ inputs.tag || 'latest' }}
         run: |
           echo "//registry.npmjs.org/:_authToken=\${NODE_AUTH_TOKEN}" > ~/.npmrc
-          npm publish --access public --provenance --tag "${{ inputs.tag || 'latest' }}"
+          if [ "$STAGE_MODE" = "true" ]; then
+            npm install -g npm@latest
+            npm stage publish --access public --provenance --tag "$DIST_TAG"
+          else
+            npm publish --access public --provenance --tag "$DIST_TAG"
+          fi
 
       # Option B: Publish via npm Trusted Publishing (OIDC, requires npm >= 11.5.1).
       # Configure at https://www.npmjs.com/package/nz-sdk/access for repo
@@ -106,6 +126,13 @@ jobs:
       - name: Publish to npm via Trusted Publishing (OIDC)
         if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) && steps.auth.outputs.mode == 'oidc' }}
         working-directory: node
+        env:
+          STAGE_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.stage }}
+          DIST_TAG: ${{ inputs.tag || 'latest' }}
         run: |
           npm install -g npm@latest
-          npm publish --access public --provenance --tag "${{ inputs.tag || 'latest' }}"
+          if [ "$STAGE_MODE" = "true" ]; then
+            npm stage publish --access public --provenance --tag "$DIST_TAG"
+          else
+            npm publish --access public --provenance --tag "$DIST_TAG"
+          fi
