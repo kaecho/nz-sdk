@@ -1,0 +1,111 @@
+name: Publish Node.js SDK to npm
+
+on:
+  push:
+    tags:
+      - "v*"
+      - "node-v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "npm dist-tag (e.g. latest, next)"
+        type: string
+        default: latest
+      dry_run:
+        description: "Run npm publish --dry-run without publishing"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Test, Build & Publish to npm
+    runs-on: ubuntu-latest
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/nz-sdk
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: node/package-lock.json
+
+      - name: Verify tag matches node/package.json version
+        if: github.event_name == 'push'
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const ref = process.env.GITHUB_REF_NAME;
+            const expected = ref.replace(/^(node-v|v)/, "");
+            const pkg = JSON.parse(fs.readFileSync("node/package.json", "utf8"));
+            console.log(`Tag=${ref} -> expected=${expected}, package.json=${pkg.version}`);
+            if (pkg.version !== expected) {
+              console.error(`Version mismatch: tag expects ${expected} but node/package.json has ${pkg.version}`);
+              process.exit(1);
+            }
+          '
+
+      - name: Install dependencies
+        working-directory: node
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+
+      - name: Type-check, build, and test
+        working-directory: node
+        run: |
+          npm run typecheck
+          npm run build
+          npm test
+          npm pack --dry-run
+
+      - name: Dry-run npm publish
+        if: github.event_name == 'workflow_dispatch' && inputs.dry_run
+        working-directory: node
+        run: npm publish --access public --dry-run --tag "${{ inputs.tag || 'latest' }}"
+
+      - name: Detect npm authentication mode
+        id: auth
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -n "$NPM_TOKEN" ]; then
+            echo "mode=token" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=oidc" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Option A: Publish using NPM_TOKEN secret + OIDC provenance attestation.
+      - name: Publish to npm via NPM_TOKEN
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) && steps.auth.outputs.mode == 'token' }}
+        working-directory: node
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          echo "//registry.npmjs.org/:_authToken=\${NODE_AUTH_TOKEN}" > ~/.npmrc
+          npm publish --access public --provenance --tag "${{ inputs.tag || 'latest' }}"
+
+      # Option B: Publish via npm Trusted Publishing (OIDC, requires npm >= 11.5.1).
+      # Configure at https://www.npmjs.com/package/nz-sdk/access for repo
+      # kaecho/nz-sdk, workflow publish-npm.yml, environment npm.
+      - name: Publish to npm via Trusted Publishing (OIDC)
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) && steps.auth.outputs.mode == 'oidc' }}
+        working-directory: node
+        run: |
+          npm install -g npm@latest
+          npm publish --access public --provenance --tag "${{ inputs.tag || 'latest' }}"

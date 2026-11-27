@@ -1,0 +1,21 @@
+nz-sdk
+Copyright (c) 2026 kaecho
+
+This project is licensed under the MIT License (see LICENSE).
+
+Upstream & Third-Party Attributions
+-----------------------------------
+
+1. Nezha Monitoring Agent & Dashboard Protocol
+   - Upstream repositories:
+     * https://github.com/nezhahq/agent (commit 93936422dc010aaaf82428c775139b4953b4c9aa, post-v2.4.0)
+     * https://github.com/nezhahq/nezha (commit 22f2184ea7dc9cc7f748827e0d33d6894880f4ad, post-v2.7.0)
+   - Upstream Copyright: Copyright (C) 2020 naiba
+   - Upstream License: DO WHAT THE FUCK YOU WANT TO PUBLIC LICENSE, Version 2 (WTFPL v2)
+   - `proto/nezha.proto` is copied verbatim from upstream to maintain exact gRPC
+     wire compatibility with Nezha Dashboard servers.
+
+2. GPU Telemetry Parsing Conventions
+   - Upstream GPU CLI parsing logic in nezhahq/agent (nvidia-smi / rocm-smi)
+     incorporates conventions originally derived from InfluxData Telegraf,
+     licensed under the MIT License (Copyright (c) 2015-2024 InfluxData Inc.).

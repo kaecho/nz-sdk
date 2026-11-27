@@ -1,0 +1,164 @@
+name: Publish Python SDK to PyPI
+
+on:
+  push:
+    tags:
+      - "v*"
+      - "py-v*"
+  workflow_dispatch:
+    inputs:
+      repository:
+        description: "Target package index"
+        type: choice
+        default: testpypi
+        options:
+          - testpypi
+          - pypi
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Test & Build Python Distribution
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: python/pyproject.toml
+
+      - name: Verify tag matches pyproject.toml version
+        if: github.event_name == 'push'
+        run: |
+          python - <<'PY'
+          import os, sys, tomllib
+          ref_name = os.environ["GITHUB_REF_NAME"]
+          expected = ref_name.removeprefix("py-v").removeprefix("v")
+          with open("python/pyproject.toml", "rb") as f:
+              version = tomllib.load(f)["project"]["version"]
+          print(f"Tag={ref_name} -> expected={expected}, pyproject.toml={version}")
+          if version != expected:
+              sys.exit(f"Version mismatch: tag expects {expected} but python/pyproject.toml has {version}")
+          PY
+
+      - name: Install dependencies and verify package
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e "./python[dev]" build twine
+          (cd python && ruff check . && mypy src tests && pytest -v)
+
+      - name: Build sdist and wheel
+        working-directory: python
+        run: |
+          rm -rf dist
+          python -m build
+          twine check dist/*
+
+      - name: Upload distribution artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-dist
+          path: python/dist/
+
+  publish-pypi:
+    name: Publish to PyPI
+    needs: build
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.repository == 'pypi')
+    environment:
+      name: pypi
+      url: https://pypi.org/p/nz-sdk
+    permissions:
+      id-token: write
+
+    steps:
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: python-dist
+          path: dist/
+
+      - name: Detect PyPI authentication mode
+        id: auth
+        env:
+          PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
+        run: |
+          if [ -n "$PYPI_API_TOKEN" ]; then
+            echo "mode=token" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=oidc" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Primary: PyPI Trusted Publishing (OIDC) — no API token secret needed.
+      # Configure at https://pypi.org/manage/account/publishing/ for repo
+      # kaecho/nz-sdk, workflow publish-pypi.yml, environment pypi.
+      - name: Publish to PyPI via Trusted Publishing (OIDC)
+        if: steps.auth.outputs.mode == 'oidc'
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+
+      # Fallback: Publish using PYPI_API_TOKEN repository/environment secret.
+      - name: Publish to PyPI via API token
+        if: steps.auth.outputs.mode == 'token'
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+          user: __token__
+          password: ${{ secrets.PYPI_API_TOKEN }}
+          attestations: false
+
+  publish-testpypi:
+    name: Publish to TestPyPI
+    needs: build
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' && inputs.repository == 'testpypi'
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/p/nz-sdk
+    permissions:
+      id-token: write
+
+    steps:
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: python-dist
+          path: dist/
+
+      - name: Detect TestPyPI authentication mode
+        id: auth
+        env:
+          TEST_PYPI_API_TOKEN: ${{ secrets.TEST_PYPI_API_TOKEN }}
+        run: |
+          if [ -n "$TEST_PYPI_API_TOKEN" ]; then
+            echo "mode=token" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=oidc" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Primary: TestPyPI Trusted Publishing (OIDC)
+      - name: Publish to TestPyPI via Trusted Publishing (OIDC)
+        if: steps.auth.outputs.mode == 'oidc'
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+          repository-url: https://test.pypi.org/legacy/
+
+      # Fallback: Publish using TEST_PYPI_API_TOKEN secret
+      - name: Publish to TestPyPI via API token
+        if: steps.auth.outputs.mode == 'token'
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+          repository-url: https://test.pypi.org/legacy/
+          user: __token__
+          password: ${{ secrets.TEST_PYPI_API_TOKEN }}
+          attestations: false
